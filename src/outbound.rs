@@ -1562,7 +1562,8 @@ async fn submit(
     let Some((name, node)) = target.split_once('@') else {
         return Err(Error::Denied);
     };
-    if permission.admits_node(node) {
+    let exact_service = !permission.admits_node(node);
+    if !exact_service {
         if matches!(request, Request::Send(_)) {
             match service
                 .client
@@ -1730,6 +1731,16 @@ async fn submit(
             )
             .await
             .map(|reply| Receipt::Reply(Box::new(reply))),
+        None if exact_service => service
+            .client
+            .send_service_with_attachments(
+                &reservation.target,
+                &reservation.framed_text,
+                Some(&key),
+                &reservation.attachments,
+            )
+            .await
+            .map(Receipt::Send),
         None => service
             .client
             .send_with_attachments(
@@ -1806,10 +1817,10 @@ mod reservation_time_tests {
             .find_map(|line| line.strip_prefix("revision = "))
             .expect("missing reviewed xmsg revision");
         assert_eq!(
-            revision, "\"50c50c456209198c4000e756a2fa9e3c14a97cf8\"",
+            revision, "\"ae6b497ec68ee125a75b7610a51c418a620d5af2\"",
             "review the node's idempotency retention boundary after a pin change"
         );
-        // Reviewed xmsg 50c50c45 storage.rs retains keys through their final TTL tick (`created_at < cutoff`).
+        // Reviewed xmsg ae6b497e storage.rs retains keys through their final TTL tick (`created_at < cutoff`).
         for nanos in [1, 999_999_999] {
             for ttl in [1, 86_400] {
                 let (created_at, retry_until) =

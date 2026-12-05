@@ -599,7 +599,7 @@ async fn retirement_cannot_remove_an_inflight_accepted_operation_under_its_servi
     let operation_verifier = verifier.clone();
     let file = fixture.store_file.clone();
     let operation_target = target.clone();
-    let mut stall = agent_stall::AgentStall::install(&from.config, "send");
+    let mut stall = agent_stall::AgentStall::install(&from.config, "send_service");
     let running = tokio::spawn(async move {
         dispatch(
             &mut Store::open(&file).unwrap(),

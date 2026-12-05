@@ -185,7 +185,7 @@ impl Bus {
                             json!({"status":"ok","attachment":{"name":frame["name"],"size":data.len(),"media_type":frame["media_type"],"sha256":hash}})
                         }
                     }
-                    "send" => {
+                    "send_service" => {
                         json!({"status":"ok","message_id":"01ARZ3NDEKTSV4RRFFQ69G5S00","address":"receiver@node","outcome":"delivered"})
                     }
                     "reply" => {
@@ -300,7 +300,7 @@ async fn attachment_retries_conflict_in_both_fingerprint_paths_and_store_only_re
         Outcome::Confirmed(_)
     ));
     assert_eq!(bus.count("attach"), 1);
-    assert_eq!(bus.count("send"), 1);
+    assert_eq!(bus.count("send_service"), 1);
     assert_eq!(
         *bus.stage_rows.lock().unwrap(),
         vec![0],
@@ -364,7 +364,7 @@ async fn grant_revocation_before_staging_or_after_staging_prevents_delivery() {
             .await
             .is_err());
         assert_eq!(bus.count("attach"), stage);
-        assert_eq!(bus.count("send"), 0);
+        assert_eq!(bus.count("send_service") + bus.count("send"), 0);
         if stage == 0 {
             assert_eq!(
                 rusqlite::Connection::open(&bus.fixture.store_file)
@@ -397,7 +397,7 @@ async fn chunk_and_finalize_each_require_fresh_authority() {
             stage,
             "a later chunk or finalization ran after revocation"
         );
-        assert_eq!(bus.count("send"), 0);
+        assert_eq!(bus.count("send_service") + bus.count("send"), 0);
     }
 }
 
@@ -426,7 +426,7 @@ async fn chunks_fit_frame_and_pending_restart_submits_stored_refs_and_key() {
         .lock()
         .unwrap()
         .iter()
-        .find(|f| f["action"] == "send")
+        .find(|f| f["action"] == "send_service")
         .unwrap()
         .clone();
     let db = rusqlite::Connection::open(&bus.fixture.store_file).unwrap();
@@ -445,7 +445,11 @@ async fn chunks_fit_frame_and_pending_restart_submits_stored_refs_and_key() {
         Outcome::Confirmed(_)
     ));
     let frames = bus.frames.lock().unwrap();
-    let retried = frames.iter().rev().find(|f| f["action"] == "send").unwrap();
+    let retried = frames
+        .iter()
+        .rev()
+        .find(|f| f["action"] == "send_service")
+        .unwrap();
     assert_eq!(first["idempotency_key"], retried["idempotency_key"]);
     assert_eq!(first["attachments"], retried["attachments"]);
 }
@@ -468,11 +472,11 @@ async fn retained_capacity_counts_existing_and_new_reference_json() {
         ),
         "reference bytes escaped retained capacity accounting"
     );
-    assert_eq!(bus.count("send"), 1);
+    assert_eq!(bus.count("send_service"), 1);
 }
 
 #[tokio::test]
-async fn old_node_still_sends_plain_text_but_file_cap_and_returned_reference_fail_closed() {
+async fn daemon_without_attachment_budget_still_sends_strict_text_but_files_fail_closed() {
     let (bus, mut store, verifier) = Bus::new(None, 65536).await;
     let plain = Request::Send(
         serde_json::from_value(json!({"request_id":"plain","to":"receiver@node","text":"hello"}))
@@ -501,7 +505,7 @@ async fn old_node_still_sends_plain_text_but_file_cap_and_returned_reference_fai
         .run(&mut store, &verifier, &request("corrupt", "abc"), &limits())
         .await
         .is_err());
-    assert_eq!(bus.count("send"), 0);
+    assert_eq!(bus.count("send_service") + bus.count("send"), 0);
 }
 
 #[tokio::test]
@@ -659,7 +663,7 @@ async fn interrupted_upload_retries_after_client_frame_budget_changes() {
         rows, 0,
         "interrupted staging created a business reservation"
     );
-    assert_eq!(bus.count("send"), 0);
+    assert_eq!(bus.count("send_service") + bus.count("send"), 0);
     assert_eq!(bus.count("attach"), 1);
     drop(serving);
     bus.fixture.config["messaging"]["xmsg"]["max_frame_bytes"] = json!(32768);
@@ -687,7 +691,7 @@ async fn interrupted_upload_retries_after_client_frame_budget_changes() {
         "same-key retry changed receipt"
     );
     assert_eq!(
-        bus.count("send"),
+        bus.count("send_service"),
         1,
         "frame-budget recovery duplicated delivery"
     );

@@ -1014,7 +1014,7 @@ async fn deadline_after_send_begins_keeps_the_outcome_unknown() {
             },
         )
         .unwrap();
-    let mut stall = agent_stall::AgentStall::install(&node.config, "send");
+    let mut stall = agent_stall::AgentStall::install(&node.config, "send_service");
     let operation = request("send-deadline", &target, "accepted before response timeout");
     let mut short = limits();
     short.timeout = std::time::Duration::from_secs(1);
@@ -1254,7 +1254,7 @@ async fn inbound_commit_and_ack_complete_while_outbound_acceptance_is_stalled() 
             let mut frame = String::new();
             socket.read_line(&mut frame).await.unwrap();
             let value: serde_json::Value = serde_json::from_str(&frame).unwrap();
-            let stalled = value["action"] == "send";
+            let stalled = value["action"] == "send_service";
             if stalled {
                 entered.take().unwrap().send(()).unwrap();
                 release.take().unwrap().await.unwrap();

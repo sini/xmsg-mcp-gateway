@@ -75,12 +75,12 @@ impl Bus {
                     .insert(attachment["sha256"].as_str().unwrap().into(), data);
                 json!({"status":"ok","attachment":attachment})
             }
-            "send" | "reply" => {
+            "send_service" | "reply" => {
                 let key = frame["idempotency_key"].as_str().unwrap().to_string();
                 if let Some(receipt) = self.effects.get(&key) {
                     return receipt.clone();
                 }
-                let receipt = if frame["action"] == "send" {
+                let receipt = if frame["action"] == "send_service" {
                     json!({"status":"ok","message_id":"sent-file","address":"receiver@peer","outcome":"delivered"})
                 } else {
                     json!({"status":"ok","reply":{"seq":7,"messageId":"owned","createdAt":1,"replierSessionId":"gateway","text":"reply","pushOutcome":"pushed","pushedMessageId":"reply-file"}})
@@ -779,7 +779,7 @@ async fn inline_send_and_reply_stage_chunks_reserve_refs_retry_once_and_feed_own
                 .find(|frame| {
                     frame["action"]
                         == if operation == "xmsg_send" {
-                            "send"
+                            "send_service"
                         } else {
                             "reply"
                         }
@@ -935,7 +935,7 @@ async fn malformed_inline_files_and_ninth_reference_are_rejected_before_staging_
             "eight-file positive boundary rejected {operation}: {body}"
         );
         let action = if operation == "xmsg_send" {
-            "send"
+            "send_service"
         } else {
             "reply"
         };

@@ -243,7 +243,7 @@ async fn an_accepted_operation_across_restart_recovers_its_original_receipt_and_
     );
     let serving = std::sync::Arc::new(fixture.serving().await);
     let send = json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"request_id":"accepted-across-restart","to":"gateway@gateway.fixture","text":"accepted before restart"}}});
-    let mut stall = agent_stall::AgentStall::install(&node.config, "send");
+    let mut stall = agent_stall::AgentStall::install(&node.config, "send_service");
     let task_serving = serving.clone();
     let task_send = send.clone();
     let request = tokio::spawn(async move {
@@ -745,7 +745,7 @@ async fn cancelling_a_handler_does_not_cancel_the_accepted_operation() {
     );
     configure(&mut fixture, &node);
     let serving = fixture.serving().await;
-    let mut stall = agent_stall::AgentStall::install(&node.config, "send");
+    let mut stall = agent_stall::AgentStall::install(&node.config, "send_service");
     let send = json!({"jsonrpc":"2.0","id":201,"method":"tools/call",
         "params":{"name":"xmsg_send","arguments":{"request_id":"cancel-operation",
             "to":"gateway@gateway.fixture","text":"accepted before handler cancellation"}}});
@@ -1038,7 +1038,7 @@ async fn handler_deadline_reports_pending_without_cancelling_accepted_work() {
     fixture.config["messaging"]["submission_timeout_ms"] = json!(1000);
     save(&fixture);
     let serving = fixture.serving().await;
-    let mut stall = agent_stall::AgentStall::install(&node.config, "send");
+    let mut stall = agent_stall::AgentStall::install(&node.config, "send_service");
     tokio::time::pause();
     let send = json!({"jsonrpc":"2.0","id":401,"method":"tools/call","params":{
         "name":"xmsg_send","arguments":{"request_id":"deadline-operation",
@@ -1164,7 +1164,7 @@ async fn expired_mcp_uncertainty_requires_reconciliation_without_resubmission() 
     );
     let serving = std::sync::Arc::new(step("gateway startup", fixture.serving()).await);
     let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"request_id":"expire-uncertainty","to":"gateway@gateway.fixture","text":"accepted once"}}});
-    let mut stall = agent_stall::AgentStall::install(&node.config, "send");
+    let mut stall = agent_stall::AgentStall::install(&node.config, "send_service");
     let task_serving = serving.clone();
     let task_call = call.clone();
     let mut task = tokio::spawn(async move {

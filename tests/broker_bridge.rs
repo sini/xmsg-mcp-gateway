@@ -161,7 +161,7 @@ async fn setup_with_list_delay(
                         json!({"status":"ok","nodes":[{"node":"node","status":"ok"}],"recipients":[{"address":"genie@node","node":"node","kind":"service","harness":"svc","status":"live","user":"fixture"}],"total":1,"truncated":false})
                     }
                 }
-                "send" => {
+                "send_service" => {
                     counter.fetch_add(1, Ordering::SeqCst);
                     assert_eq!(frame["to"], "genie@node");
                     let text = frame["text"].as_str().unwrap();
@@ -502,7 +502,7 @@ mod agent_stall;
 async fn cancelling_broker_handler_keeps_the_accepted_submission_owned_by_the_worker() {
     let (fixture, bus) = setup().await;
     let config = serde_json::from_value(fixture.config["messaging"]["xmsg"].clone()).unwrap();
-    let mut stall = agent_stall::AgentStall::install(&config, "send");
+    let mut stall = agent_stall::AgentStall::install(&config, "send_service");
     let serving = Arc::new(
         Serving::from_owner_file(&fixture.config_file)
             .await
@@ -923,7 +923,7 @@ async fn post_send_deadline_is_unknown_and_status_never_resubmits() {
         &serde_json::to_vec(&fixture.config).unwrap(),
     );
     let config = serde_json::from_value(fixture.config["messaging"]["xmsg"].clone()).unwrap();
-    let mut stall = agent_stall::AgentStall::install(&config, "send");
+    let mut stall = agent_stall::AgentStall::install(&config, "send_service");
     let serving = Arc::new(
         Serving::from_owner_file(&fixture.config_file)
             .await

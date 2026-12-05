@@ -124,7 +124,14 @@ grant. `complete` is true when both scoped lists are empty. `truncated` still
 indicates the daemon page cap.
 
 For `xmsg_send`, exact `<service>@<node>` entries admit only live
-`svc` services; `*@<node>` entries resolve `<instance-id or label>@<node>`,
+`svc` services. The gateway submits confirmed exact-service targets through
+strict service delivery, with staged attachment references when present.
+That requires a gateway-side daemon with strict service delivery and its
+attachment extension, and peers with strict delivery support. Leaf
+mailboxes cannot carry strict service sends. A refusal follows the
+existing outcome handling without a second submission.
+
+`*@<node>` entries resolve `<instance-id or label>@<node>`,
 `<parent>/<child>@<node>` and `<service>@<node>` through the leaf's live
 `xmsg list` view on healthy `<node>`, refusing ambiguous labels (`> 1` live
 matches). When `*@<node>` is admitted and the sidecar's `list` refuses

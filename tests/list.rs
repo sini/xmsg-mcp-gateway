@@ -10,7 +10,7 @@ mod provider;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
@@ -28,6 +28,7 @@ struct ListBus {
     list_frames: Arc<Mutex<Vec<Value>>>,
     list_response: Arc<Mutex<Value>>,
     sent_frames: Arc<Mutex<Vec<Value>>>,
+    refuse_strict: Arc<AtomicBool>,
     reply_frames: Arc<Mutex<Vec<Value>>>,
     list_gate: Arc<Mutex<Option<Arc<ListGate>>>>,
 }
@@ -170,6 +171,8 @@ async fn setup_list_bus_with_paging(policy: Policy, page: bool) -> (fixture::Fix
     let delay_source = list_delay.clone();
     let sent_frames = Arc::new(Mutex::new(Vec::new()));
     let sent_sink = sent_frames.clone();
+    let refuse_strict = Arc::new(AtomicBool::new(false));
+    let strict_refusal = refuse_strict.clone();
     let reply_frames = Arc::new(Mutex::new(Vec::new()));
     let reply_sink = reply_frames.clone();
     let list_gate: Arc<Mutex<Option<Arc<ListGate>>>> = Arc::new(Mutex::new(None));
@@ -219,17 +222,23 @@ async fn setup_list_bus_with_paging(policy: Policy, page: bool) -> (fixture::Fix
                     list_frame_sink.lock().unwrap().push(frame);
                     response
                 }
-                "send" => {
+                "send" | "send_service" => {
                     let mut guard = sent_sink.lock().unwrap();
                     let idx = guard.len() + 1;
                     let address = frame["to"].clone();
+                    let refused =
+                        frame["action"] == "send_service" && strict_refusal.load(Ordering::SeqCst);
                     guard.push(frame);
-                    json!({
-                        "status": "ok",
-                        "message_id": format!("01ARZ3NDEKTSV4RRFFQ69G5S{idx:02}"),
-                        "address": address,
-                        "outcome": "delivered"
-                    })
+                    if refused {
+                        json!({"status": "error", "error": "not_found"})
+                    } else {
+                        json!({
+                            "status": "ok",
+                            "message_id": format!("01ARZ3NDEKTSV4RRFFQ69G5S{idx:02}"),
+                            "address": address,
+                            "outcome": "delivered"
+                        })
+                    }
                 }
                 "reply" => {
                     let mut guard = reply_sink.lock().unwrap();
@@ -295,6 +304,7 @@ async fn setup_list_bus_with_paging(policy: Policy, page: bool) -> (fixture::Fix
             list_frames,
             list_response,
             sent_frames,
+            refuse_strict,
             reply_frames,
             list_gate,
         },
@@ -1455,11 +1465,41 @@ async fn node_scoped_targets_send_to_sessions_and_subagents_and_enforce_reply_or
         let frames = bus.sent_frames.lock().unwrap();
         assert_eq!(frames.len(), before + 1);
         assert_eq!(frames.last().unwrap()["to"], to);
+        assert_eq!(
+            frames.last().unwrap()["action"],
+            if req_id == "send-exact-service" {
+                "send_service"
+            } else {
+                "send"
+            },
+        );
         assert!(frames.last().unwrap()["text"]
             .as_str()
             .unwrap()
             .ends_with(body));
     }
+
+    // A successful preflight can race service removal. The strict refusal must not trigger
+    // an ordinary send, even while the fixture still advertises the service.
+    bus.refuse_strict.store(true, Ordering::SeqCst);
+    let before = bus.sent_frames.lock().unwrap().len();
+    let (_, result, _) = fixture::request(
+        &serving,
+        "good-token",
+        rpc("tools/call", json!({"name":"xmsg_send","arguments":{
+            "request_id":"strict-exact-unavailable", "to":"genie@sini.other", "text":"must not fall back"
+        }})),
+    ).await;
+    assert_eq!(
+        result["result"]["structuredContent"]["state"], "unknown",
+        "{result}"
+    );
+    {
+        let frames = bus.sent_frames.lock().unwrap();
+        assert_eq!(frames.len(), before + 1);
+        assert_eq!(frames[before]["action"], "send_service");
+    }
+    bus.refuse_strict.store(false, Ordering::SeqCst);
 
     // Ambiguous label on admitted node (`dup-label@sini.bitstream`), inactive recipient on
     // admitted node (`sess-inactive@sini.bitstream`), and Oracle (2): same session on
