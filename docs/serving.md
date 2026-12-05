@@ -67,7 +67,7 @@ Only the owner CLI/store changes per-grant policy. Empty send/reply policy
 `send.targets` may be empty (`{"send":{"targets":[],"required_scope":"..."},"reply":null}`),
 while `reply.targets` must still be non-empty (`if self.reply.as_ref().is_some_and(|permission| permission.targets.is_empty()) { return Err(Error::Configuration); }`).
 When `send` is configured and its `required_scope` is required by the verifier,
-`xmsg_list(node?, kind?, status?, within?)` (`within` integer `1..=604800`) is
+`xmsg_list(node?, kind?, status?, within?, tag?)` (`within` integer `1..=604800`) is
 advertised and returns only the grant's `send.targets` with full upstream
 recipient metadata (`address`, `kind`, `harness`, `label`, `status`, `node`,
 `user`, `registered_at`, `last_seen`) and `nodes` (`node`, `status`) restricted
@@ -78,6 +78,12 @@ never the daemon's unpermitted count), and `truncated` passes through from the
 daemon's capped `list` response so an incomplete inventory never reads as complete;
 optional filters only narrow that set and never widen it. An enabled grant with
 a registered mailbox still exposes its scoped recovery reads.
+
+**Planned.** Connector tools can read session `tags` on visible live
+instances and pass `tag` to select an exact match. No tag-writing tool is
+exposed. Tagged responses may include coverage for requested nodes named in
+the connector's send policy. See [Outbound list behavior](outbound.md)
+for the tag format and coverage fields.
 
 The real-node cells
 [`real_mcp_send_keeps_request_identity_and_owner_policy`](../tests/messaging.rs),

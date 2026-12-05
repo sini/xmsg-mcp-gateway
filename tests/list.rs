@@ -25,7 +25,7 @@ struct ListBus {
     tasks: Vec<tokio::task::JoinHandle<()>>,
     list_calls: Arc<AtomicUsize>,
     list_delay: Arc<Mutex<std::time::Duration>>,
-    last_list_frame: Arc<Mutex<Option<Value>>>,
+    list_frames: Arc<Mutex<Vec<Value>>>,
     list_response: Arc<Mutex<Value>>,
     sent_frames: Arc<Mutex<Vec<Value>>>,
     reply_frames: Arc<Mutex<Vec<Value>>>,
@@ -47,6 +47,10 @@ impl Drop for ListBus {
 }
 
 async fn setup_list_bus(policy: Policy) -> (fixture::Fixture, ListBus) {
+    setup_list_bus_with_paging(policy, false).await
+}
+
+async fn setup_list_bus_with_paging(policy: Policy, page: bool) -> (fixture::Fixture, ListBus) {
     let mut fixture = fixture::Fixture::new();
     let directory = fixture.keys._directory.path();
     std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -114,8 +118,8 @@ async fn setup_list_bus(policy: Policy) -> (fixture::Fixture, ListBus) {
 
     let list_calls = Arc::new(AtomicUsize::new(0));
     let list_calls_counter = list_calls.clone();
-    let last_list_frame = Arc::new(Mutex::new(None));
-    let last_frame_sink = last_list_frame.clone();
+    let list_frames = Arc::new(Mutex::new(Vec::new()));
+    let list_frame_sink = list_frames.clone();
     let list_response = Arc::new(Mutex::new(json!({
         "status": "ok",
         "nodes": [
@@ -190,8 +194,30 @@ async fn setup_list_bus(policy: Policy) -> (fixture::Fixture, ListBus) {
                     if !delay.is_zero() {
                         tokio::time::sleep(delay).await;
                     }
-                    *last_frame_sink.lock().unwrap() = Some(frame);
-                    response_source.lock().unwrap().clone()
+                    let mut response = response_source.lock().unwrap().clone();
+                    if page {
+                        let rows = response["recipients"].as_array_mut().unwrap();
+                        rows.retain(|row| {
+                            frame["kind"]
+                                .as_str()
+                                .is_none_or(|kind| row["kind"] == kind)
+                                && frame["tag"].as_str().is_none_or(|tag| {
+                                    row["tags"]
+                                        .as_array()
+                                        .unwrap()
+                                        .iter()
+                                        .any(|item| item == tag)
+                                })
+                        });
+                        rows.sort_by_key(|row| std::cmp::Reverse(row["registered_at"].as_i64()));
+                        let total = rows.len();
+                        let limit = frame["limit"].as_u64().unwrap_or(50) as usize;
+                        rows.truncate(limit);
+                        response["total"] = json!(total);
+                        response["truncated"] = json!(total > limit);
+                    }
+                    list_frame_sink.lock().unwrap().push(frame);
+                    response
                 }
                 "send" => {
                     let mut guard = sent_sink.lock().unwrap();
@@ -266,7 +292,7 @@ async fn setup_list_bus(policy: Policy) -> (fixture::Fixture, ListBus) {
             tasks: vec![service_task, agent_task],
             list_calls,
             list_delay,
-            last_list_frame,
+            list_frames,
             list_response,
             sent_frames,
             reply_frames,
@@ -790,7 +816,7 @@ async fn xmsg_list_filters_only_narrow_and_never_widen_policy_targets() {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK, "{value}");
     assert_eq!(
-        bus.last_list_frame.lock().unwrap().as_ref().unwrap()["node"],
+        bus.list_frames.lock().unwrap().last().unwrap()["node"],
         "peer.node"
     );
     assert_eq!(
@@ -1855,6 +1881,124 @@ async fn xmsg_list_exposes_permitted_session_metadata_and_filters_nodes_to_polic
 }
 
 #[tokio::test]
+async fn xmsg_list_scopes_tagged_sessions_and_coverage_to_connector_grants() {
+    let policy = Policy {
+        send: Some(Permission {
+            targets: BTreeSet::from([
+                "*@node".into(),
+                "*@peer.node".into(),
+                "alpha@legacy.node".into(),
+            ]),
+            required_scope: "identity:read".into(),
+        }),
+        reply: None,
+    };
+    let (fixture, bus) = setup_list_bus(policy).await;
+    let recipient = |address: &str, node: &str, kind: &str, tags: &[&str]| {
+        let harness = if kind == "service" { "svc" } else { "codex" };
+        json!({"address": address, "node": node, "kind": kind, "status": "live",
+               "user": "alice", "harness": harness, "tags": tags})
+    };
+    *bus.list_response.lock().unwrap() = json!({
+        "status": "ok",
+        "nodes": [
+            {"node": "node", "status": "ok"},
+            {"node": "peer.node", "status": "unreachable"},
+            {"node": "legacy.node", "status": "ok"},
+            {"node": "hidden.node", "status": "ok"}
+        ],
+        "recipients": [
+            recipient("root@node", "node", "instance",
+                &["INVALID", "review", "one", "two", "three", "four", "five", "six", "seven", "nine"]),
+            recipient("other@node", "node", "instance", &["review-extra"]),
+            recipient("service@node", "node", "service", &["review"]),
+            recipient("root@legacy.node", "legacy.node", "instance", &["review", "other-secret"]),
+            recipient("secret@hidden.node", "hidden.node", "instance", &["review", "secret-tag"])
+        ],
+        "coverage": {
+            "complete": false,
+            "unanswered": ["peer.node", "hidden.node"],
+            "tag_incapable": ["legacy.node", "hidden.node"]
+        },
+        "total": 5,
+        "truncated": false
+    });
+    let serving = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+    let call = |arguments: Value| {
+        fixture::request(
+            &serving,
+            "good-token",
+            rpc(
+                "tools/call",
+                json!({"name": "xmsg_list", "arguments": arguments}),
+            ),
+        )
+    };
+    let (status, value, _) = call(json!({})).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{value}");
+    let listed = &value["result"]["structuredContent"];
+    let tags = json!(["review", "one", "two", "three", "four", "five", "six", "seven"]);
+    assert_eq!(listed["total"], 3, "{listed}");
+    assert_eq!(listed["recipients"][1]["tags"], tags, "{listed}");
+    assert_eq!(listed["recipients"][2]["address"], "service@node");
+    assert!(listed["recipients"][2].get("tags").is_none());
+    assert!(listed.get("coverage").is_none());
+
+    let (status, value, _) = call(json!({"tag": "review"})).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{value}");
+    {
+        let frames = bus.list_frames.lock().unwrap();
+        assert_eq!(frames.len(), 3);
+        assert!(
+            frames[1]["tag"].is_null(),
+            "the page must be tag-independent"
+        );
+        assert_eq!(frames[2]["kind"], "service");
+        assert_eq!(frames[2]["tag"], "coverage");
+        assert_eq!(frames[2]["limit"], 1);
+    }
+    let listed = &value["result"]["structuredContent"];
+    assert_eq!(listed["total"], 1, "{listed}");
+    assert_eq!(listed["recipients"][0]["address"], "root@node");
+    assert_eq!(listed["recipients"][0]["tags"], tags);
+    assert_eq!(
+        listed["coverage"],
+        json!({
+            "complete": false, "unanswered": ["peer.node"], "tag_incapable": ["legacy.node"]
+        })
+    );
+    assert!(!listed.to_string().contains("hidden.node"));
+    assert!(!listed.to_string().contains("secret-tag"));
+
+    let (_, value, _) = call(json!({"tag": "review", "node": "node"})).await;
+    assert_eq!(
+        value["result"]["structuredContent"]["coverage"],
+        json!({
+            "complete": true, "unanswered": [], "tag_incapable": []
+        })
+    );
+
+    let calls = bus.list_calls.load(Ordering::SeqCst);
+    for arguments in [
+        json!({"tag": "INVALID"}),
+        json!({"tag": "review", "status": "inactive"}),
+    ] {
+        let (_, value, _) = call(arguments).await;
+        assert_eq!(value["error"]["code"], -32602, "{value}");
+    }
+    let (_, value, _) = call(json!({"tag": "review", "node": "hidden.node"})).await;
+    assert_eq!(
+        value["result"]["structuredContent"],
+        json!({
+            "recipients": [], "nodes": [], "total": 0, "truncated": false
+        })
+    );
+    assert_eq!(bus.list_calls.load(Ordering::SeqCst), calls);
+}
+
+#[tokio::test]
 async fn xmsg_list_surfaces_truncated_daemon_cap_and_filters_unpermitted() {
     let policy = Policy {
         send: Some(Permission {
@@ -2133,4 +2277,64 @@ async fn context_mask_rejects_unknown_fields_at_startup() {
     assert!(Serving::from_owner_file(&fixture.config_file)
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn unauthorized_tag_membership_does_not_change_list_page() {
+    let policy = Policy {
+        send: Some(Permission {
+            targets: BTreeSet::from(["*@node".into(), "allowed-service@same.node".into()]),
+            required_scope: "identity:read".into(),
+        }),
+        reply: None,
+    };
+    let (fixture, bus) = setup_list_bus_with_paging(policy, true).await;
+    let serving = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+    let allowed = json!({
+        "address": "allowed-root@node", "node": "node", "kind": "instance", "status": "live",
+        "user": "alice", "registered_at": 1, "tags": ["review"]
+    });
+    let mut results = Vec::new();
+    for hidden_match in [false, true] {
+        let mut rows = vec![allowed.clone()];
+        for index in 0..49 {
+            rows.push(json!({
+                "address": format!("hidden-{index}@same.node"), "node": "same.node",
+                "kind": "instance", "status": "live", "user": "alice", "registered_at": 2 + index,
+                "tags": if hidden_match { ["review"] } else { ["other"] }
+            }));
+        }
+        rows.push(json!({
+            "address": "old@same.node", "node": "same.node", "kind": "instance", "status": "live",
+            "user": "alice", "registered_at": 0,
+            "tags": if hidden_match { ["review"] } else { ["other"] }
+        }));
+        *bus.list_response.lock().unwrap() = json!({
+            "status": "ok",
+            "nodes": [{"node": "node", "status": "ok"}, {"node": "same.node", "status": "ok"}],
+            "recipients": rows,
+            "coverage": {"complete": true, "unanswered": [], "tag_incapable": []},
+            "total": 51,
+            "truncated": true
+        });
+        let (_, value, _) = fixture::request(
+            &serving,
+            "good-token",
+            rpc(
+                "tools/call",
+                json!({"name": "xmsg_list", "arguments": {"tag": "review"}}),
+            ),
+        )
+        .await;
+        assert!(value["result"]["structuredContent"].is_object(), "{value}");
+        results.push(value["result"]["structuredContent"].clone());
+    }
+    assert_eq!(results[0]["total"], 1, "active allowed result control");
+    assert_eq!(results[0]["truncated"], true, "daemon page cap control");
+    assert_eq!(
+        results[0], results[1],
+        "only unauthorized tag membership changed"
+    );
 }

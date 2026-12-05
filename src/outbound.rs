@@ -398,6 +398,7 @@ pub struct ListArguments {
     pub kind: Option<String>,
     pub status: Option<String>,
     pub within: Option<u64>,
+    pub tag: Option<String>,
 }
 
 impl ListArguments {
@@ -414,6 +415,9 @@ impl ListArguments {
                 .status
                 .as_deref()
                 .is_some_and(|status| !matches!(status, "live" | "inactive"))
+            || self.tag.as_deref().is_some_and(|tag| {
+                !valid_session_tag(tag) || self.status.as_deref() == Some("inactive")
+            })
             || self.within.is_some_and(|within| {
                 within == 0 || within > 604_800 || self.status.as_deref() == Some("live")
             })
@@ -422,6 +426,14 @@ impl ListArguments {
         }
         Ok(())
     }
+}
+
+fn valid_session_tag(tag: &str) -> bool {
+    let mut bytes = tag.bytes();
+    let alphanumeric = |byte: u8| byte.is_ascii_lowercase() || byte.is_ascii_digit();
+    tag.len() <= 64
+        && bytes.next().is_some_and(alphanumeric)
+        && bytes.all(|byte| alphanumeric(byte) || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -442,6 +454,8 @@ pub struct ListedRecipient {
     pub last_seen: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<SessionContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
@@ -461,6 +475,8 @@ pub struct FilteredList {
     pub total: usize,
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<xmsg::client::ListCoverage>,
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -798,17 +814,35 @@ pub fn filter_recipients(
                     .as_deref()
                     .is_none_or(|status| item.status == status)
         })
-        .map(|item| ListedRecipient {
-            address: item.address,
-            kind: item.kind,
-            harness: item.harness,
-            label: item.label,
-            status: item.status,
-            node: item.node,
-            user: item.user,
-            registered_at: item.registered_at,
-            last_seen: item.last_seen,
-            context: item.context,
+        .map(|item| {
+            let tags = if item.kind == "instance" {
+                item.tags
+                    .into_iter()
+                    .filter(|tag| valid_session_tag(tag))
+                    .take(8)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            ListedRecipient {
+                address: item.address,
+                kind: item.kind,
+                harness: item.harness,
+                label: item.label,
+                status: item.status,
+                node: item.node,
+                user: item.user,
+                registered_at: item.registered_at,
+                last_seen: item.last_seen,
+                context: item.context,
+                tags,
+            }
+        })
+        .filter(|item| {
+            arguments
+                .tag
+                .as_ref()
+                .is_none_or(|tag| item.tags.contains(tag))
         })
         .collect();
     recipients.sort_by(|left, right| left.address.cmp(&right.address));
@@ -824,12 +858,29 @@ pub fn filter_recipients(
         .collect();
     nodes.sort_by(|left, right| left.node.cmp(&right.node));
     nodes.dedup_by(|left, right| left.node == right.node);
+    let coverage = listed
+        .coverage
+        .filter(|_| arguments.tag.is_some())
+        .map(|mut coverage| {
+            let visible = |node: &String| {
+                permission.is_some_and(|allowed| allowed.names_node(node))
+                    && arguments
+                        .node
+                        .as_ref()
+                        .is_none_or(|requested| node == requested)
+            };
+            coverage.unanswered.retain(visible);
+            coverage.tag_incapable.retain(visible);
+            coverage.complete = coverage.unanswered.is_empty() && coverage.tag_incapable.is_empty();
+            coverage
+        });
     let total = recipients.len();
     Ok(FilteredList {
         recipients,
         nodes,
         total,
         truncated: listed.truncated,
+        coverage,
     })
 }
 
@@ -1009,10 +1060,11 @@ pub(crate) async fn list_verified(
             nodes: Vec::new(),
             total: 0,
             truncated: false,
+            coverage: None,
         });
     }
     let remaining = limits.timeout.saturating_sub(started.elapsed());
-    let listed = match tokio::time::timeout(
+    let mut listed = match tokio::time::timeout(
         remaining,
         service.client.list(xmsg::client::ListQuery {
             name: None,
@@ -1047,6 +1099,28 @@ pub(crate) async fn list_verified(
         }
         Err(error) => return Err(error.into()),
     };
+    listed.coverage = if arguments.tag.is_some() && !listed.nodes.is_empty() {
+        // The daemon caps matching rows before the gateway can apply connector grants.
+        // A fixed service query obtains coverage without tag-dependent roster paging.
+        let probe = service.client.list(xmsg::client::ListQuery {
+            name: None,
+            node: arguments.node.clone(),
+            kind: Some("service".into()),
+            status: None,
+            within: None,
+            limit: Some(1),
+            tag: Some("coverage".into()),
+        });
+        let remaining = limits.timeout.saturating_sub(started.elapsed());
+        tokio::time::timeout(remaining, probe)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|response| response.coverage)
+    } else {
+        None
+    };
+    require_current(context, &Store::open_for_dispatch(&store_file)?)?;
     filter_recipients(&policy, arguments, listed)
 }
 
@@ -1977,6 +2051,7 @@ mod events_reply_tests {
             kind: None,
             status: None,
             within: None,
+            tag: None,
         };
         let filtered = filter_recipients(&policy, &args, parsed).unwrap();
         assert_eq!(filtered.recipients.len(), 1);

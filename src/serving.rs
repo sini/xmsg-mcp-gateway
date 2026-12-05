@@ -1244,11 +1244,12 @@ fn tools(app: &App, identity: &VerifiedIdentity, policy: &Policy, grant: &Author
                 "securitySchemes":[{"type":"oauth2","scopes":scopes}]}));
         }
         if list_enabled(app, identity, &policy.send) {
-            tools.push(json!({"name":"xmsg_list","description":"List authorized send-policy targets with full recipient metadata and permitted node status.",
+            tools.push(json!({"name":"xmsg_list","description":"List authorized targets and session tags, with an optional exact tag filter and scoped coverage.",
                 "inputSchema":{"type":"object","properties":{"node":{"type":"string","minLength":1},
                     "kind":{"type":"string","enum":["service","instance","subagent"]},
                     "status":{"type":"string","enum":["live","inactive"]},
-                    "within":{"type":"integer","minimum":1,"maximum":604800}},
+                    "within":{"type":"integer","minimum":1,"maximum":604800},
+                    "tag":{"type":"string","minLength":1,"maxLength":64,"pattern":"^[a-z0-9][a-z0-9._-]{0,63}$"}},
                     "required":[],"additionalProperties":false},
                 "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false},
                 "securitySchemes":[{"type":"oauth2","scopes":scopes}]}));

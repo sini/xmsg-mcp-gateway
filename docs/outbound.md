@@ -90,7 +90,7 @@ if self
 }
 ```
 
-`xmsg_list(node?, kind?, status?, within?)` is gated by `send.required_scope`
+`xmsg_list(node?, kind?, status?, within?, tag?)` is gated by `send.required_scope`
 (no new scope). It queries the leaf's existing `xmsg list` and filters the
 returned recipients to `send.targets` with live status on healthy nodes: exact
 `<service>@<node>` entries admit only `svc` services, while `*@<node>` entries
@@ -107,7 +107,23 @@ node metadata or unpermitted target counts. Permitted recipients carry full upst
 some `send.targets` entry, `total` is the count of permitted recipients in this
 page (`recipients.len()`), and `truncated` passes through from the daemon's capped
 `list` response (default cap 50, max 500) so an incomplete inventory never reads
-as complete without disclosing how many unauthorized targets exist. For `xmsg_send`, exact `<service>@<node>` entries admit only live
+as complete without disclosing how many unauthorized targets exist.
+
+**Planned.** Visible live instance rows carry up to eight validated session
+`tags` when present. Use `xmsg_list(tag: "orchestrator.proj")` to find a
+session with that exact tag on the current capped page. Tags match
+`^[a-z0-9][a-z0-9._-]{0,63}$`, and `tag` requires a live query. The gateway
+applies the filter after the daemon's page cap so hidden tags cannot change
+which rows the gateway receives. If `truncated` is true, narrow by `node` or
+`kind: "instance"` to inspect a smaller page.
+
+For a tagged query, the gateway makes a separate, bounded coverage request.
+It includes `coverage` when the daemon supplies it within the request deadline.
+`unanswered` and `tag_incapable` name nodes within both the query and the
+grant. `complete` is true when both scoped lists are empty. `truncated` still
+indicates the daemon page cap.
+
+For `xmsg_send`, exact `<service>@<node>` entries admit only live
 `svc` services; `*@<node>` entries resolve `<instance-id or label>@<node>`,
 `<parent>/<child>@<node>` and `<service>@<node>` through the leaf's live
 `xmsg list` view on healthy `<node>`, refusing ambiguous labels (`> 1` live
