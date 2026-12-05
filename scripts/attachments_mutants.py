@@ -50,7 +50,7 @@ FRESH = "grant_revocation_before_staging_or_after_staging_prevents_delivery"
 CHUNKS = "chunk_and_finalize_each_require_fresh_authority"
 CAPACITY = "retained_capacity_counts_existing_and_new_reference_json"
 COMPAT = (
-    "old_node_still_sends_plain_text_but_file_cap_and_returned_reference_fail_closed"
+    "daemon_without_attachment_budget_still_sends_strict_text_but_files_fail_closed"
 )
 OWNED = (
     "owned_read_is_bounded_untrusted_and_checks_every_custody_dimension_before_bus_io"

@@ -9,24 +9,28 @@ from transport_compat import ROOT, build, build_test, command, live, pins, stamp
 CASES = [
     (
         "allow",
-        'if !peer_cfg.allow.iter().any(|op| op == "send") {',
-        "if false {",
+        "src/pairing/auth.rs",
+        "Operation::Send => {\n                self.has(&[\"send\"])",
+        "Operation::Send => {\n                true",
         "federation_requires_peer_send_permission",
     ),
     (
         "principals",
-        "if !peer_cfg.principals.is_empty() {",
-        "if false {",
+        "src/fed.rs",
+        "&& !peer_cfg.principals.is_empty()",
+        "&& false",
         "federation_requires_the_approved_service_principal",
     ),
     (
         "targets",
+        "src/fed.rs",
         "if !target_matches_allowlist(&t, allowed_targets) {",
         "if false {",
         "federation_requires_the_approved_target",
     ),
     (
         "from",
+        "src/fed.rs",
         "if let Some(ref from_list) = peer_cfg.from {",
         "if let Some(ref from_list) = None::<Vec<String>> {",
         "federation_requires_the_observed_source_address",
@@ -53,23 +57,16 @@ def main():
         )
         command(["git", "checkout", "--detach", pin["revision"]], source)
         stamp(source, pin["revision"])
-        entry = source / "src/fed.rs"
-        unmodified = entry.read_text()
-        for name, before, after, case in CASES:
+        for name, rel_path, before, after, case in CASES:
             baseline = live(executable, original, pin["revision"], case=case)
             assert (
                 baseline.returncode == 0
                 and f"gateway-real-node-complete:federation-{name}" in baseline.stdout
             ), (name, "baseline failed", baseline.stderr)
-            # Restrict send-policy mutations to its actual handler, excluding other operations.
-            start = (
-                unmodified.index("async fn fed_send_message_handler")
-                if name != "from"
-                else 0
-            )
-            prefix, body = unmodified[:start], unmodified[start:]
-            assert before in body, (name, "mutation site drifted")
-            entry.write_text(prefix + body.replace(before, after, 1))
+            entry = source / rel_path
+            unmodified = entry.read_text()
+            assert before in unmodified, (name, "mutation site drifted")
+            entry.write_text(unmodified.replace(before, after, 1))
             try:
                 binary = build(
                     source,

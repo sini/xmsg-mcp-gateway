@@ -670,7 +670,7 @@
         "^transport mutant targets: GREEN baseline / RED intended$",
         "^transport mutant from: GREEN baseline / RED intended$"
       ],
-      "script_sha256": "6b2a4ee1bc34225fdb9ca48c02585071686ccd346ce02bb1869f290c318ce8dd"
+      "script_sha256": "39b7aab95a6531dbe09ba8e1f52fd41e3372d5d9f0f9caa0619709cd67e8f8f6"
     },
     {
       "id": "custody",
@@ -1236,7 +1236,7 @@
         "^read\\-post\\-authority: GREEN baseline / RED intended / GREEN restored$",
         "^upload\\-geometry: GREEN baseline / RED intended / GREEN restored$"
       ],
-      "script_sha256": "118eac5e02c5cd19e57eb03f60426db5816f23cfa481d9b5d446363dfb74e077"
+      "script_sha256": "0836d21c2fc3cc12d2f11dff3e8dda9a663bd80067fde6ff2d5fadfed64d9abd"
     },
     {
       "id": "authorization_server",
