@@ -15,7 +15,7 @@ chacha20poly1305 = "0.10"
 getrandom = "0.3"
 httpdate = "1"
 time = { version = "0.3", features = ["formatting", "parsing"] }
-xmsg = { git = "https://github.com/sini/xmsg", rev = "ae6b497ec68ee125a75b7610a51c418a620d5af2", default-features = false, features = ["client"] }
+xmsg = { git = "https://github.com/sini/xmsg", rev = "6aac4a3d46aa27dd7f18fad03f04299113233208", default-features = false, features = ["client"] }
 clap = { version = "4.5", features = ["derive"] }
 rusqlite = { version = "0.40.2", features = ["bundled", "backup"] }
 serde = { version = "1.0", features = ["derive"] }

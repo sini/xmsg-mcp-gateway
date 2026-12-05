@@ -309,6 +309,27 @@ impl Store {
         Ok(revision + 1)
     }
 
+    pub(crate) fn has_strict_service_routes(&self) -> Result<bool, Error> {
+        let mut query = self.connection.prepare(
+            "SELECT document FROM outbound_policy JOIN grants ON grants.id = outbound_policy.grant_id
+             WHERE grants.enabled = 1",
+        )?;
+        let documents = query.query_map([], |row| row.get::<_, String>(0))?;
+        for document in documents {
+            let policy: Policy = serde_json::from_str(&document?)?;
+            if policy.send.is_some_and(|send| {
+                send.targets.iter().any(|target| {
+                    target
+                        .split_once('@')
+                        .is_some_and(|(_, node)| !send.admits_node(node))
+                })
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn outbound_policy(&self, grant_id: &str) -> Result<Policy, Error> {
         outbound_policy_on(&self.connection, grant_id)
     }
@@ -1817,10 +1838,10 @@ mod reservation_time_tests {
             .find_map(|line| line.strip_prefix("revision = "))
             .expect("missing reviewed xmsg revision");
         assert_eq!(
-            revision, "\"ae6b497ec68ee125a75b7610a51c418a620d5af2\"",
+            revision, "\"6aac4a3d46aa27dd7f18fad03f04299113233208\"",
             "review the node's idempotency retention boundary after a pin change"
         );
-        // Reviewed xmsg ae6b497e storage.rs retains keys through their final TTL tick (`created_at < cutoff`).
+        // Reviewed xmsg 6aac4a3d storage.rs retains keys through their final TTL tick (`created_at < cutoff`).
         for nanos in [1, 999_999_999] {
             for ttl in [1, 86_400] {
                 let (created_at, retry_until) =

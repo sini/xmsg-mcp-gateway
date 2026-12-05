@@ -127,7 +127,10 @@ For `xmsg_send`, exact `<service>@<node>` entries admit only live
 `svc` services. The gateway submits confirmed exact-service targets through
 strict service delivery, with staged attachment references when present.
 That requires a gateway-side daemon with strict service delivery and its
-attachment extension, and peers with strict delivery support. Leaf
+attachment extension, and peers with strict delivery support. At startup,
+the gateway warns when an enabled exact-only send grant needs
+`strict_service_send` and the local daemon hello does not advertise it.
+Restart the gateway after upgrading the local daemon to recheck the hello. Leaf
 mailboxes cannot carry strict service sends. A refusal follows the
 existing outcome handling without a second submission.
 

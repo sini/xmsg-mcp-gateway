@@ -88,6 +88,25 @@ impl From<session::Error> for StartupError {
     }
 }
 
+pub(crate) async fn register_for_startup(
+    config: &XmsgConfig,
+    manifest: &DeploymentManifest,
+    store: &Store,
+) -> Result<xmsg::client::RegisteredService, StartupError> {
+    let registered = session::register(config, manifest).await?;
+    use xmsg::client::CAP_STRICT_SERVICE_SEND;
+
+    if !registered.supports_capability(CAP_STRICT_SERVICE_SEND)
+        && store
+            .has_strict_service_routes()
+            .map_err(StartupError::Store)?
+    {
+        tracing::warn!(target: "gateway_registration", capability = CAP_STRICT_SERVICE_SEND,
+            "Enabled exact service send grants need a capability the local xmsg daemon did not advertise. Upgrade the local xmsg daemon.");
+    }
+    Ok(registered)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EventsConfiguration {
@@ -600,7 +619,8 @@ impl Serving {
             if attachment_metadata && messaging.xmsg.operation_timeout_ms == 0 {
                 return Err(StartupError::AttachmentTimeout);
             }
-            let registered = session::register(&messaging.xmsg, &messaging.manifest).await?;
+            let registered =
+                register_for_startup(&messaging.xmsg, &messaging.manifest, &store).await?;
             let attachments_enabled =
                 attachment_metadata && registered.max_attachment_bytes().is_some();
             if attachments_enabled && messaging.xmsg.operation_timeout_ms <= 11_000 {

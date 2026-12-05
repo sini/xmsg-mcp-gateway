@@ -431,6 +431,106 @@ mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;
 
+    #[tokio::test]
+    async fn startup_warns_when_an_enabled_exact_send_needs_strict_service_support() {
+        use crate::grants::Binding;
+        use crate::outbound::{Permission, Policy};
+        use crate::serving::register_for_startup;
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        for (enabled, wildcard, advertised, warns) in [
+            (true, false, false, true),
+            (false, false, false, false),
+            (true, true, false, false),
+            (true, false, true, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut store = Store::initialize(&dir.path().join("store.db")).unwrap();
+            store.migrate_custody().unwrap();
+            store.migrate_outbound().unwrap();
+            store
+                .enroll(
+                    "grant",
+                    &Binding {
+                        service: "gateway".into(),
+                        issuer: "https://issuer.example/".into(),
+                        resource: "https://gateway.example/mcp".into(),
+                        subject: "owner".into(),
+                        hosted_client: "hosted-client".into(),
+                    },
+                )
+                .unwrap();
+            let mut targets = std::collections::BTreeSet::from(["expert@peer".into()]);
+            if wildcard {
+                targets.insert("*@peer".into());
+            }
+            store
+                .apply_outbound_policy(
+                    "grant",
+                    &Policy {
+                        send: Some(Permission {
+                            targets,
+                            required_scope: "send".into(),
+                        }),
+                        reply: None,
+                    },
+                    Some(enabled),
+                )
+                .unwrap();
+            let config = XmsgConfig {
+                service: "gateway".into(),
+                expected_node: "fixture".into(),
+                daemon_uid: xmsg::client::current_uid(),
+                register_socket: dir.path().join("register.sock"),
+                agent_socket: dir.path().join("agent.sock"),
+                max_frame_bytes: 4096,
+                operation_timeout_ms: 1000,
+            };
+            let manifest = DeploymentManifest {
+                reply_ttl_secs: 60,
+                idempotency_ttl_secs: 60,
+                svc_queue_cap: 10,
+                dedup_lifetime_secs: 60,
+                max_framed_bytes: 4096,
+            };
+            let hello = UnixListener::bind(&config.register_socket).unwrap();
+            let daemon = tokio::spawn(async move {
+                let mut stream = BufReader::new(hello.accept().await.unwrap().0);
+                stream.read_line(&mut String::new()).await.unwrap();
+                let mut ack = json!({"status":"ok","node":"fixture","address":"gateway@fixture",
+                    "reply_ttl_secs":60,"idempotency_ttl_secs":60,"svc_queue_cap":10,"max_body_bytes":4096});
+                if advertised {
+                    ack["capabilities"] = json!(["strict_service_send"]);
+                }
+                stream
+                    .get_mut()
+                    .write_all(format!("{ack}\n").as_bytes())
+                    .await
+                    .unwrap();
+                std::future::pending::<()>().await;
+            });
+            let (writer, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            let subscriber = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(move || writer.try_clone().unwrap())
+                .finish();
+            register_for_startup(&config, &manifest, &store)
+                .with_subscriber(subscriber)
+                .await
+                .unwrap();
+            use std::io::Read;
+            let mut log = String::new();
+            reader.read_to_string(&mut log).unwrap();
+            assert_eq!(log.contains("strict_service_send"), warns, "{log}");
+            daemon.abort();
+            let _ = daemon.await;
+        }
+    }
+
     #[test]
     fn production_bus_observations_preserve_fractional_retention() {
         for nanos in [1, 999_999_999] {
