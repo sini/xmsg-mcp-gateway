@@ -68,6 +68,30 @@ def require_diagnostic(result, fixture, identity, *, summary):
             raise RuntimeError("child identity exposed command arguments")
 
 
+def write_fixture(fixture, identity, summary):
+    text = f"#!{sys.executable}\nimport json, os, subprocess, sys, time\n"
+    if summary:
+        text += "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+        text += "pid = child.pid\n"
+    else:
+        text += "pid = os.getpid()\n"
+    text += "cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (getattr(os, 'process_cpu_count', os.cpu_count)() or 1)\n"
+    staging = identity.with_suffix(".tmp")
+    text += f"with open({str(staging)!r}, 'x') as handle: json.dump({{'pid':pid,'command':sys.argv,'available_cpu_count':cpu}}, handle)\n"
+    text += f"os.replace({str(staging)!r}, {str(identity)!r})\n"
+    text += (
+        "for i in range(25): print(f'test completed_{i} ... ok', flush=True)\n"
+    )
+    text += f"print('test {CELL} ...', flush=True)\n"
+    text += f"print({SECRET!r}, flush=True)\nprint({SECRET!r}, file=sys.stderr, flush=True)\n"
+    if summary:
+        text += "print('test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out', flush=True)\n"
+    else:
+        text += "time.sleep(30)\n"
+    fixture.write_text(text)
+    fixture.chmod(0o700)
+
+
 def main():
     source = SOURCE.read_text()
     mutations = [
@@ -156,30 +180,6 @@ def main():
         prefix="gateway-timeout-diagnostics-"
     ) as directory:
         root = Path(directory)
-        fixtures = {}
-        for summary in (False, True):
-            fixture = root / ("fixture-b" if summary else "fixture-a")
-            identity = root / ("identity-b" if summary else "identity-a")
-            text = f"#!{sys.executable}\nimport json, os, subprocess, sys, time\n"
-            if summary:
-                text += "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
-                text += "pid = child.pid\n"
-            else:
-                text += "pid = os.getpid()\n"
-            text += "cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (getattr(os, 'process_cpu_count', os.cpu_count)() or 1)\n"
-            text += f"open({str(identity)!r}, 'w').write(json.dumps({{'pid':pid,'command':sys.argv,'available_cpu_count':cpu}}))\n"
-            text += (
-                "for i in range(25): print(f'test completed_{i} ... ok', flush=True)\n"
-            )
-            text += f"print('test {CELL} ...', flush=True)\n"
-            text += f"print({SECRET!r}, flush=True)\nprint({SECRET!r}, file=sys.stderr, flush=True)\n"
-            if summary:
-                text += "print('test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out', flush=True)\n"
-            else:
-                text += "time.sleep(30)\n"
-            fixture.write_text(text)
-            fixture.chmod(0o700)
-            fixtures[summary] = fixture, identity
         arms = [
             ("positive-before-summary", source, False, None),
             ("positive-after-summary", source, True, None),
@@ -188,7 +188,9 @@ def main():
             assert source.count(old) == 1, (name, "source mutation site drift")
             arms.append((name, source.replace(old, new, 1), summary, reason))
         for arm, text, summary, expected_red in arms:
-            fixture, identity = fixtures[summary]
+            fixture = root / f"{arm}.fixture"
+            identity = root / f"{arm}.identity"
+            write_fixture(fixture, identity, summary)
             variant = root / f"{arm}.py"
             variant.write_text(text)
             marker = f"timeout-diagnostics-executed:{nonce}:{arm}"
