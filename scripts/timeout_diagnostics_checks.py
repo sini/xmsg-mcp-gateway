@@ -159,7 +159,6 @@ def main():
         fixtures = {}
         for summary in (False, True):
             fixture = root / ("fixture-b" if summary else "fixture-a")
-            identity = root / ("identity-b" if summary else "identity-a")
             text = f"#!{sys.executable}\nimport json, os, subprocess, sys, time\n"
             if summary:
                 text += "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
@@ -167,7 +166,11 @@ def main():
             else:
                 text += "pid = os.getpid()\n"
             text += "cpu = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else (getattr(os, 'process_cpu_count', os.cpu_count)() or 1)\n"
-            text += f"open({str(identity)!r}, 'w').write(json.dumps({{'pid':pid,'command':sys.argv,'available_cpu_count':cpu}}))\n"
+            text += "identity_path = os.environ['GATEWAY_FIXTURE_IDENTITY']\n"
+            text += "tmp_identity = f'{identity_path}.tmp'\n"
+            text += "with open(tmp_identity, 'w') as handle:\n"
+            text += "    handle.write(json.dumps({'pid': pid, 'command': sys.argv, 'available_cpu_count': cpu}))\n"
+            text += "os.replace(tmp_identity, identity_path)\n"
             text += (
                 "for i in range(25): print(f'test completed_{i} ... ok', flush=True)\n"
             )
@@ -179,7 +182,7 @@ def main():
                 text += "time.sleep(30)\n"
             fixture.write_text(text)
             fixture.chmod(0o700)
-            fixtures[summary] = fixture, identity
+            fixtures[summary] = fixture
         arms = [
             ("positive-before-summary", source, False, None),
             ("positive-after-summary", source, True, None),
@@ -188,7 +191,8 @@ def main():
             assert source.count(old) == 1, (name, "source mutation site drift")
             arms.append((name, source.replace(old, new, 1), summary, reason))
         for arm, text, summary, expected_red in arms:
-            fixture, identity = fixtures[summary]
+            fixture = fixtures[summary]
+            identity = root / f"identity-{arm}"
             variant = root / f"{arm}.py"
             variant.write_text(text)
             marker = f"timeout-diagnostics-executed:{nonce}:{arm}"
@@ -204,7 +208,11 @@ def main():
             )
             result = subprocess.run(
                 [sys.executable, "-c", code, str(variant), str(fixture)],
-                env={**os.environ, "PYTHONPATH": str(ROOT / "scripts")},
+                env={
+                    **os.environ,
+                    "PYTHONPATH": str(ROOT / "scripts"),
+                    "GATEWAY_FIXTURE_IDENTITY": str(identity),
+                },
                 capture_output=True,
                 text=True,
                 timeout=6,
