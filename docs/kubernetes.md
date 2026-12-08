@@ -26,7 +26,7 @@ configuration means. This page covers only how the chart lays it out.
 | `Deployment` | `replicas: 1` and `strategy: Recreate`: one SQLite writer on a `ReadWriteOnce` volume, and the old pod stops before the new one migrates. Pod `fsGroup` with `fsGroupChangePolicy: OnRootMismatch`, so kubelet never re-adds group access to the `0700` state directories. `seccompProfile: RuntimeDefault`, no service-account token, no service links. |
 | `ServiceAccount` | `automountServiceAccountToken: false`. |
 | `ConfigMap` `-config` | `serving.json`, plus `binding-<id>.json` and `policy-<id>.json` per grant. World-readable, never writable. A checksum annotation restarts the pod when it changes, because the gateway and the leaf read configuration only at start. |
-| `ConfigMap` `-peers` | The leaf's `peers.json`, `{"peers": <xmsg.peers>}`. |
+| `ConfigMap` `-peers` | The leaf's [`peers.json`](#leaf-peers). |
 | `PersistentVolumeClaim` | Unless `persistence.existingClaim` is set. It holds the grant store, custody and the leaf's database. |
 | `Service` | Only with `gateway.podNetwork`. |
 | `HTTPRoute` | Only with `httpRoute.enabled`. See [public OAuth paths](#public-oauth-paths). |
@@ -37,6 +37,24 @@ Every container runs as one uid (`uid`, default 10001, the image's user) with
 capability dropped. The uid must be shared: the leaf admits `register.sock` and
 `agent.sock` callers by peer uid, and the chart writes the same uid into
 `serving.json` as `messaging.xmsg.daemon_uid`.
+
+## Leaf peers
+
+With `xmsg.peers`, the chart writes `{"peers": <xmsg.peers>}` to the leaf's
+`peers.json`. When neither option is set, it writes `{"peers":{}}`.
+
+To supply a complete peers file, set `xmsg.peersBundle` to its JSON text or
+load it directly from a file:
+
+```sh
+helm template gw charts/xmsg-mcp-gateway -f my-values.yaml \
+  --set-file xmsg.peersBundle=peers.json
+```
+
+Omit `xmsg.peers` when providing a bundle. The chart checks that the bundle
+is a JSON object with a `peers` key, then writes the original text, including
+an optional `reverse_observe` section, to the ConfigMap. The leaf reads and
+validates the file at startup.
 
 ## Pod-owned paths
 

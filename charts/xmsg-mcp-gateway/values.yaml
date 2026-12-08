@@ -107,8 +107,11 @@ xmsg:
     # Required: a kubernetes.io/tls Secret carrying the leaf's federation identity
     # (for example a cert-manager Certificate with a SPIFFE URI SAN).
     existingSecret: ""
-  # Written inside {"peers": ...}: the leaf's hubs (xmsg hubs-and-leaves docs).
-  peers: {}
+  # Optional: the leaf's hubs, written inside {"peers": ...}. The default is an empty map.
+  # peers: {}
+  # Optional: the complete rendered peers.json (including reverse_observe if present).
+  # Supply a JSON string or --set-file xmsg.peersBundle=peers.json. Omit xmsg.peers.
+  # peersBundle: ''
   # Node limits, passed to the leaf and copied into serving.json's messaging.manifest
   # so both sides agree. These are xmsg's defaults.
   limits:
