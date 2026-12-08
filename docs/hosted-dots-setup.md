@@ -14,6 +14,9 @@ OpenAI's Secure MCP Tunnel:
    `xmsg` behind it) used to verify tunnel transport, connection-form options and
    signed webhook wakeup before building the production gateway.
 
+For an OAuth-capable MCP client connecting over public HTTPS, see
+[Path B](#path-b--direct-https-ingress).
+
 Read [OAuth provider setup](provider-setup.md), [serving configuration](serving.md),
 and [Rust mailbox Events](events.md) first. Upstream references:
 [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels),
@@ -643,3 +646,85 @@ Report these results, with no secrets: which authentication options the form off
 the pass/fail table from section 6, with times; whether the tunnel or the fallback carried it; the
 `tunnel-client` version; and content-free diagnostic steps or error codes. Do not attach raw requests or
 credential-bearing error text.
+
+# Path B — direct HTTPS ingress
+
+Path B connects a Streamable HTTP MCP client to
+`https://gateway.example/mcp` through a TLS-terminating Gateway API
+`HTTPRoute`. It uses the same gateway process, grant store, and xmsg
+sidecar as the tunnel. Keep the MCP resource URL and its token audience
+consistent across both paths.
+
+## Route and client configuration
+
+Start from [the chart's pod-network values](kubernetes.md#public-oauth-paths).
+Configure the ingress Gateway with a TLS certificate for the public host and
+allow it to reach the gateway Service. The Service speaks HTTP inside the
+cluster. Restrict that connection to the ingress using NetworkPolicy.
+
+```yaml
+gateway:
+  podNetwork: true
+serving:
+  allowed_hosts: [gateway.example, 127.0.0.1]
+httpRoute:
+  enabled: true
+  mcp: true
+  hostnames: [gateway.example]
+  parentRefs:
+    - name: public-gateway
+      namespace: ingress
+      sectionName: https
+```
+
+Replace the host and Gateway reference with your own values. Preserve the
+public Host header and the `Authorization` header through the ingress.
+The chart routes protected-resource discovery and the public OAuth paths.
+Setting `httpRoute.mcp` also routes `/mcp` and its nested discovery path.
+The owner/admin interface stays off the public route. If a browser client
+sends an Origin header, include that client's exact origin in
+`serving.allowed_origins`.
+
+Use [the gateway authorization server with upstream Kanidm](authorization-server.md)
+or a [compatible external provider](provider-setup.md). Configure the
+authorization server or verifier with the exact HTTPS MCP resource. For
+the external-provider path, configure its issuer and verify that the token's
+audience matches the MCP resource or the verifier's explicit
+provider-specific audience. Register the client's exact redirect URI and
+give its identity only the scopes and target grants needed for the test.
+
+In an OAuth-capable, non-OpenAI MCP client, select Streamable HTTP, enter the
+HTTPS MCP resource URL, and complete sign-in. Use the tool list to confirm
+the expected capability set before sending. For an unauthenticated
+diagnostic request, this should return HTTP 401 with a
+`WWW-Authenticate: Bearer resource_metadata="…"` challenge pointing to the
+public gateway's protected-resource metadata.
+
+```sh
+curl -i -X POST https://gateway.example/mcp
+```
+
+## Local validation
+
+An isolated fixture used the MCP TypeScript SDK over loopback HTTPS with
+a proxy matching the direct MCP paths, a synthetic issuer, and scratch
+xmsg daemons. It completed a synthetic authorization code exchange with
+S256 PKCE and the MCP resource parameter. It checked the unauthenticated
+401 challenge, called `xmsg_identity`, `xmsg_list`, and `xmsg_send`, matched
+the send receipt to one inbox delivery, and checked a wrong-audience 401.
+
+## Live checks still needed — owner-run
+
+1. Through your deployed HTTPRoute, sign in to Kanidm using an OAuth-capable
+   non-OpenAI MCP client. Record the client version and whether
+   `xmsg_identity` and `xmsg_list` show the intended grant and target.
+2. Send one agreed test message to your designated test recipient. Confirm
+   reception using the returned message ID.
+3. From a separate unauthenticated client, check the 401 challenge and fetch
+   its `resource_metadata` URL. Using an owner-controlled test client,
+   confirm a token for a different audience receives 401.
+4. Open the existing tunnel connection against the same gateway and grant
+   store. Repeat the appropriate [tunnel acceptance checks](#p4-cutover-checks-to-record)
+   with the tunnel's authorized client.
+5. Record status, client version and the test message ID. Keep tokens,
+   secrets, and callback URLs out of the receipt.
