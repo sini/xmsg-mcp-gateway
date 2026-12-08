@@ -83,6 +83,9 @@ MUTANTS = [
     ("probes-disabled", "deployment.yaml", "{{- if (ternary $r.enabled true (hasKey $r \"enabled\")) }}", "{{- if true }}"),
     ("probes-timings", "deployment.yaml", "timeoutSeconds: {{ int $r.timeoutSeconds }}", "timeoutSeconds: 99"),
     ("probes-readiness-allowed-hosts", "_helpers.tpl", "{{- $readinessEnabled := and .Values.gateway.podNetwork (ternary $r.enabled true (hasKey $r \"enabled\")) -}}", "{{- $readinessEnabled := .Values.gateway.podNetwork -}}"),
+    ("peers-bundle", "configmap.yaml", '$peers = .Values.xmsg.peersBundle', '$peers = fromJson .Values.xmsg.peersBundle | toJson'),
+    ("peers-conflict", "configmap.yaml", '{{- if hasKey .Values.xmsg "peers" -}}', '{{- if false -}}'),
+    ("peers-invalid", "configmap.yaml", '{{- if not (hasKey (fromJson .Values.xmsg.peersBundle) "peers") -}}', '{{- if false -}}'),
 ]
 
 
@@ -218,6 +221,40 @@ def assertions(docs, vals):
         )
 
 
+def check_peers_bundle(chart, values, failed):
+    config = values_of(values)
+    del config["xmsg"]["peers"]
+    with tempfile.TemporaryDirectory() as tmp:
+        values = pathlib.Path(tmp) / "values.yaml"
+        values.write_text(yaml.safe_dump(config))
+        bundle = pathlib.Path(tmp) / "peers.json"
+        opt = ("--set-file", f"xmsg.peersBundle={bundle}")
+        for payload in (
+            '{ "peers": {} }\n',
+            '{\n  "reverse_observe": {"leaf_enabled": false, "routes": []},\n  "peers": {}\n}\n',
+        ):
+            bundle.write_text(payload)
+            r = helm(chart, values, *opt)
+            if r.returncode != 0:
+                failed.setdefault("peers-bundle", []).append(r.stderr.strip())
+            else:
+                peers = next(
+                    d for d in yaml.safe_load_all(r.stdout)
+                    if d and d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-peers")
+                )
+                if peers["data"]["peers.json"] != payload:
+                    failed.setdefault("peers-bundle", []).append("bundle bytes changed")
+        for legacy in ('{}', '{"hub": {}}'):
+            r = helm(chart, values, *opt, "--set-json", f"xmsg.peers={legacy}")
+            if r.returncode == 0 or "cannot set both xmsg.peers and xmsg.peersBundle" not in r.stderr:
+                failed.setdefault("peers-conflict", []).append(f"unexpected result for xmsg.peers={legacy}: {r.stderr.strip()}")
+        for payload in ('{"peers":', '[]', '{}', ''):
+            bundle.write_text(payload)
+            r = helm(chart, values, *opt)
+            if r.returncode == 0 or "xmsg.peersBundle must be a JSON object with a peers key" not in r.stderr:
+                failed.setdefault("peers-invalid", []).append(f"unexpected result for {payload!r}: {r.stderr.strip()}")
+
+
 def run(chart):
     """Return {assertion: [failure details]} over every example values file."""
     failed = {}
@@ -341,6 +378,8 @@ def run(chart):
     r_ok = helm(chart, files[1], "--set", "tunnel.enabled=false", "--set", "gateway.probes.readiness.enabled=false", "--set-json", 'serving.allowed_hosts=["gateway.example.com"]')
     if r_ok.returncode != 0:
         failed.setdefault("probes-readiness-allowed-hosts", []).append(f"expected render success with readiness disabled: {r_ok.stderr.strip()}")
+
+    check_peers_bundle(chart, files[0], failed)
 
     return failed
 

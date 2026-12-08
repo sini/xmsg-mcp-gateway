@@ -117,6 +117,7 @@
           "properties": {"existingSecret": {"type": "string"}}
         },
         "peers": {"type": "object"},
+        "peersBundle": {"type": "string"},
         "limits": {
           "type": "object",
           "additionalProperties": false,

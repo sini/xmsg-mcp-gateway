@@ -1,4 +1,14 @@
 {{- include "gw.checkBudgets" . -}}
+{{- $peers := dict "peers" (.Values.xmsg.peers | default dict) | toJson -}}
+{{- if hasKey .Values.xmsg "peersBundle" -}}
+  {{- if hasKey .Values.xmsg "peers" -}}
+    {{- fail "cannot set both xmsg.peers and xmsg.peersBundle" -}}
+  {{- end -}}
+  {{- if not (hasKey (fromJson .Values.xmsg.peersBundle) "peers") -}}
+    {{- fail "xmsg.peersBundle must be a JSON object with a peers key" -}}
+  {{- end -}}
+  {{- $peers = .Values.xmsg.peersBundle -}}
+{{- end -}}
 # Nonsecret owner configuration: world-readable, never writable (docs/serving.md).
 apiVersion: v1
 kind: ConfigMap
@@ -20,4 +30,4 @@ metadata:
   labels:
     {{- include "gw.labels" . | nindent 4 }}
 data:
-  peers.json: {{ dict "peers" .Values.xmsg.peers | toJson | quote }}
+  peers.json: {{ $peers | quote }}
