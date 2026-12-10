@@ -118,12 +118,38 @@
               '';
           # The reference Helm chart's structural invariants, each with a mutant it must catch.
           k8s =
+            let
+              # Pinned JSON schemas for every kind the chart renders, so kubeconform runs offline.
+              k8sSchema = name: hash: {
+                name = "k8s/${name}.json";
+                path = pkgs.fetchurl {
+                  url = "https://raw.githubusercontent.com/yannh/kubernetes-json-schema/2bfaff3898a7a4fa4e4760da3d2656211c9b4c71/v1.32.0-standalone-strict/${name}.json";
+                  inherit hash;
+                };
+              };
+              schemas = pkgs.linkFarm "k8s-schemas" [
+                (k8sSchema "deployment-apps-v1" "sha256-/xEFEpbpthjDobEgujTEHx05vuH9klqz3+FN/Op75O0=")
+                (k8sSchema "service-v1" "sha256-0GZdwnnu96WE71z+4bB+DwCFhnfYp4+BrGxx3K9u89A=")
+                (k8sSchema "configmap-v1" "sha256-4Ord69Z3wIqgkrLaImTYasT8NO7RErn6wpRbPwDB6bE=")
+                (k8sSchema "persistentvolumeclaim-v1" "sha256-gMiijM9Ua3najv4X+RxKcKsEe0zLxow7hUOqktMMxa8=")
+                (k8sSchema "serviceaccount-v1" "sha256-gZPWw1YUdcbT1cROH67bHfU5BTc9kEvBcBVpQybWWc8=")
+                {
+                  name = "gateway.networking.k8s.io/httproute_v1.json";
+                  path = pkgs.fetchurl {
+                    url = "https://raw.githubusercontent.com/datreeio/CRDs-catalog/89c736bdde38b5fecd0f8436ec5f3aa3679a3b86/gateway.networking.k8s.io/httproute_v1.json";
+                    hash = "sha256-5WkuYu3ZuKFL0lJ9CnMuF0pkkTGqTUcVlzfcZSfFnKU=";
+                  };
+                }
+              ];
+            in
             pkgs.runCommand "check-k8s-chart"
               {
                 nativeBuildInputs = [
                   pkgs.kubernetes-helm
+                  pkgs.kubeconform
                   (pkgs.python3.withPackages (ps: [ ps.pyyaml ]))
                 ];
+                K8S_SCHEMAS = schemas;
               }
               ''
                 export HOME="$TMPDIR"
