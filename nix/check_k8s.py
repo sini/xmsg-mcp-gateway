@@ -11,15 +11,20 @@ Renders the chart with every ci/*-values.yaml file and asserts:
 5. Routes carry only the public OAuth paths (plus /mcp only when asked for).
 6. One replica, Recreate, fsGroupChangePolicy OnRootMismatch.
 7. A budget violation refuses to render.
+8. Every rendered object validates against its Kubernetes API schema
+   (kubeconform -strict: unknown fields fail; a kind with no schema fails).
 
 Then it applies each mutant below to a copy of the chart and requires the named
 assertion to fail: a check that cannot go red proves nothing.
 
-Usage: check_k8s.py <chart-dir>   (needs helm on PATH and PyYAML)
+Usage: check_k8s.py <chart-dir>   (needs helm and kubeconform on PATH, PyYAML, and
+K8S_SCHEMAS naming a directory of k8s/<kind>-<version>.json and
+<group>/<kind>_<version>.json schemas; flake.nix pins them)
 """
 
 import ipaddress
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -86,6 +91,8 @@ MUTANTS = [
     ("peers-bundle", "configmap.yaml", '$peers = .Values.xmsg.peersBundle', '$peers = fromJson .Values.xmsg.peersBundle | toJson'),
     ("peers-conflict", "configmap.yaml", '{{- if hasKey .Values.xmsg "peers" -}}', '{{- if false -}}'),
     ("peers-invalid", "configmap.yaml", '{{- if not (hasKey (fromJson .Values.xmsg.peersBundle) "peers") -}}', '{{- if false -}}'),
+    ("schema", "deployment.yaml", "enableServiceLinks: false", "enableServiceLink: false"),
+    ("schema", "service.yaml", "apiVersion: v1", "apiVersion: v2"),
 ]
 
 
@@ -103,6 +110,23 @@ def render(chart, values):
     if r.returncode != 0:
         raise RuntimeError(f"helm template {values.name} failed: {r.stderr.strip()}")
     return [d for d in yaml.safe_load_all(r.stdout) if d]
+
+
+def schema_errors(manifests):
+    """kubeconform -strict over a rendered stream; None when every object validates."""
+    schemas = os.environ["K8S_SCHEMAS"]
+    r = subprocess.run(
+        [
+            "kubeconform", "-strict", "-summary",
+            "-schema-location", schemas + "/k8s/{{ .ResourceKind }}{{ .KindSuffix }}.json",
+            "-schema-location", schemas + "/{{ .Group }}/{{ .ResourceKind }}_{{ .ResourceAPIVersion }}.json",
+        ],
+        input=manifests,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return None if r.returncode == 0 else (r.stdout + r.stderr).strip()
 
 
 def values_of(values):
@@ -265,6 +289,9 @@ def run(chart):
         for name, ok, detail in assertions(render(chart, values), values_of(values)):
             if not ok:
                 failed.setdefault(name, []).append(f"{values.name}: {detail}")
+        err = schema_errors(helm(chart, values).stdout)
+        if err:
+            failed.setdefault("schema", []).append(f"{values.name}: {err}")
     # The preMigrate slot (where a pre-migration backup goes) sits between init
     # and the real store's migrations.
     vals = values_of(files[0])

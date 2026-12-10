@@ -1,4 +1,4 @@
-# Kubernetes reference chart
+# Deploy on Kubernetes
 
 `charts/xmsg-mcp-gateway/` is a **reference; adapt** Helm chart for one gateway pod:
 the gateway, its `xmsg --leaf` sidecar, and an optional OpenAI `tunnel-client`. It
@@ -18,6 +18,73 @@ helm template gw charts/xmsg-mcp-gateway -f my-values.yaml
 The [serving configuration](serving.md), [Events](events.md) and
 [hosted setup](hosted-dots-setup.md) guides remain the reference for what the
 configuration means. This page covers only how the chart lays it out.
+
+## Deploy
+
+You create these before installing. The chart references each by name and never
+creates any of them:
+
+1. A Secret holding the gateway's credentials (the lookup secret, the Events key, and
+   any authorization-server secrets), named by `secrets.existingSecret`.
+2. A `kubernetes.io/tls` Secret with the leaf's federation identity, named by
+   `xmsg.tls.existingSecret`. Its certificate must be one your xmsg hubs trust.
+3. With the tunnel: a Secret with the tunnel runtime key (`tunnel.apiKeySecret`).
+4. Your leaf's peers file, either as `xmsg.peers` or as a complete bundle
+   (`xmsg.peersBundle`; see [leaf peers](#leaf-peers)).
+
+Then pin every image by digest and install:
+
+```sh
+helm install gw charts/xmsg-mcp-gateway -n xmsg-gateway -f my-values.yaml \
+  --set-file xmsg.peersBundle=peers.json
+```
+
+The pod is Ready when its init chain has finished and, with `gateway.podNetwork`,
+the readiness probe passes. A new grant is disabled until you enable it
+([init chain](#the-grant-store-init-chain)). Network policy, the proxy in front of
+the listener and the issuer of the leaf's certificate are yours to configure.
+
+## Values
+
+Every value, its default, and what it controls. `values.schema.json` rejects
+unknown keys and wrong types at render time.
+
+| Value | Default | Meaning |
+|---|---|---|
+| `uid` | `10001` | The uid and gid of every container, and `messaging.xmsg.daemon_uid`. |
+| `fullnameOverride` | `""` | Resource name prefix; empty means `<release>-xmsg-mcp-gateway`. |
+| `serviceAccount.name` | `""` | ServiceAccount name; empty means the full name. It is the `sa/<name>` part of a SPIFFE identity. |
+| `image.repository`, `tag`, `digest`, `pullPolicy` | `ghcr.io/sini/xmsg-mcp-gateway`, `latest`, `""`, `IfNotPresent` | The gateway image, also used by every store step. A digest takes precedence over the tag. |
+| `helperImage.repository`, `tag`, `digest` | `docker.io/library/busybox`, `1.37`, `""` | A shell image for `prepare`. |
+| `gateway.port` | `8787` | The listener port. |
+| `gateway.podNetwork` | `false` | Bind the pod network and render the Service and probes; see [exposure and probes](#exposure-and-probes). |
+| `gateway.resources` | `{}` | The gateway container's resources. |
+| `gateway.probes.readiness.*`, `gateway.probes.liveness.*` | enabled; period 10 s / 20 s; liveness delay 30 s | `enabled`, `initialDelaySeconds`, `periodSeconds`, `timeoutSeconds`, `failureThreshold`. `null` uses the Kubernetes default. |
+| `serving` | `{}` (required) | `serving.json` without the [pod-owned fields](#pod-owned-paths). |
+| `secrets.existingSecret` | `""` (required) | The credentials Secret. |
+| `secrets.items[]` | `[]` | `key`, `mode` (default `"0400"`), `base64Decode`: each becomes `/run/xmsg-mcp-gateway/keys/<key>`. |
+| `store.eventsKey` | `""` | The `secrets.items` key passed to `migrate-events --key-file`. |
+| `store.authorizationServer` | `false` | Add `migrate-authorization-server` to the chain. |
+| `store.grants[]` | `[]` | `id`, `binding`, `policy`: one `store-apply-<id>` each (and `store-enroll-<id>` with bootstrap). |
+| `store.bootstrap.enabled` | `false` | Run `init --if-needed` and `enroll --if-needed`. |
+| `store.preMigrate[]` | `[]` | Init containers, verbatim, before the migrations (for example a backup). |
+| `xmsg.image.repository`, `tag`, `digest` | `ghcr.io/sini/xmsg`, `latest`, `""` | The leaf sidecar's image. |
+| `xmsg.principal` | `""` (required) | The leaf principal and `messaging.xmsg.service`. |
+| `xmsg.tls.existingSecret` | `""` (required) | The leaf's `kubernetes.io/tls` federation identity. |
+| `xmsg.peers` | unset | The hubs map, written as `{"peers": ...}`. |
+| `xmsg.peersBundle` | unset | The complete `peers.json` text (with `reverse_observe` if any), written verbatim. Not with `xmsg.peers`. |
+| `xmsg.limits.replyTtl`, `idempotencyTtl`, `svcQueueCap`, `maxBody` | `604800`, `86400`, `100`, `65536` | Node limits, passed to the leaf and copied into `messaging.manifest`. |
+| `xmsg.extraArgs[]`, `xmsg.resources` | `[]`, `{}` | Extra `xmsg serve` arguments; the leaf container's resources. |
+| `tunnel.enabled` | `false` | Add the `tunnel-client` sidecar; see [tunnel sidecar](#tunnel-sidecar). |
+| `tunnel.image.*`, `tunnel.id`, `tunnel.controlPlaneBaseUrl` | `ghcr.io/openai/tunnel-client`, `""`, `https://api.openai.com` | The sidecar's image, Platform tunnel id and control plane. |
+| `tunnel.apiKeySecret.name`, `key` | `""`, `tunnel-runtime-key` | The tunnel runtime key's Secret. |
+| `tunnel.oauthOrigins[]`, `extraArgs[]`, `resources` | `[]`, `[]`, `{}` | Trusted OAuth origins; extra arguments; resources. |
+| `persistence.existingClaim` | `""` | Use this claim instead of creating one. |
+| `persistence.size`, `storageClassName`, `labels` | `1Gi`, `""`, `{}` | The created claim (for example a backup-group label). |
+| `httpRoute.enabled`, `hostnames[]`, `parentRefs[]`, `mcp` | `false`, `[]`, `[]`, `false` | Gateway API routes; see [public OAuth paths](#public-oauth-paths). |
+| `custodyAlerts.enabled`, `namespace`, `labels`, `selector` | `false`, `""`, `{}`, `""` | The Loki rule ConfigMap; see [custody alerts](#custody-alerts). |
+| `podAnnotations`, `nodeSelector`, `tolerations`, `affinity` | empty | Standard pod scheduling and annotations. |
+| `extraVolumes[]` | `[]` | Extra pod volumes, for `store.preMigrate` hooks. |
 
 ## What the chart renders
 
@@ -270,5 +337,7 @@ file and asserts the structural invariants: one uid across containers and
 `daemon_uid`, hardening on every container, the init-chain order with `--if-needed`
 and no enablement change, no non-loopback bind without `allow_non_loopback_bind`,
 only the public OAuth route paths, the single-writer envelope, and a refused budget
-violation. It then applies each mutant listed in `nix/check_k8s.py` to a copy of the
+violation. Every rendered object is also validated with `kubeconform -strict`
+against Kubernetes and Gateway API schemas pinned in `flake.nix`, so an unknown
+field or a kind without a schema fails. It then applies each mutant listed in `nix/check_k8s.py` to a copy of the
 chart and requires its assertion to fail.
