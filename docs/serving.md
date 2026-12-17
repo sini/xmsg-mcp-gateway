@@ -113,12 +113,18 @@ observations are coalesced in the existing bounded custody ledger to
 `min(reply_ttl / 2, 60 seconds)`, while disconnect/reconnect transitions remain
 durable before readiness. A disconnect invalidates the
 old handle and withdraws dispatch snapshots. Re-registration uses the same
-identity validation and Q1 checks, with a one-second backoff doubling to at most
-30 seconds. Readiness is published only after a durable reconnect record and a
-final health check. Changed limits or ledger failure keep messaging unavailable;
+identity validation and Q1 checks. Startup and recovery share a capped
+exponential backoff with jitter. Each wait is between half the current ceiling
+and the ceiling, starting with a one-second ceiling and doubling up to 30
+seconds. When the daemon is temporarily unavailable at startup, the gateway
+waits without binding its HTTP listener. Readiness follows validated
+registration, a durable link record, and a final health check. Changed limits or ledger failure keep messaging unavailable;
 the manifest is never adapted automatically. While blocked on changed limits, the
-owner keeps trying registration and drops each rejected handle, eventually once
-every 30 seconds. The status remains blocked throughout that register/drop cycle.
+owner keeps trying registration and drops each rejected handle. The status
+remains blocked throughout that register/drop cycle. An explicit authorization
+refusal stops retries. At startup it exits with the refusal code. During
+recovery, identity reports `blocked` with `registration_refused`, the code
+and the action to take.
 
 `xmsg_identity` includes `messaging_status` only in this profile: `ready` with the
 registered mailbox, `reconnecting`, or `blocked` with a reason. Sends and replies

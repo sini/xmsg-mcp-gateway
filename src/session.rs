@@ -15,6 +15,8 @@ use crate::xmsg_config::{DeploymentManifest, ManifestError, XmsgConfig};
 pub(crate) enum Error {
     #[error("registration unavailable")]
     Registration(#[source] ClientError),
+    #[error("xmsg registration refused ({code}); check daemon service authorization and the service name")]
+    RegistrationRefused { code: String },
     #[error(transparent)]
     Manifest(#[from] ManifestError),
     #[error("registered identity unavailable")]
@@ -27,7 +29,12 @@ pub(crate) async fn register(
     config: &XmsgConfig,
     manifest: &DeploymentManifest,
 ) -> Result<RegisteredService, Error> {
-    let registered = config.register().await.map_err(Error::Registration)?;
+    let registered = config.register().await.map_err(|error| match error {
+        ClientError::Refused { code } if code != "unavailable" => {
+            Error::RegistrationRefused { code }
+        }
+        error => Error::Registration(error),
+    })?;
     registered.health().map_err(Error::Registration)?;
     manifest.check(
         registered.reply_ttl_secs(),
@@ -37,6 +44,69 @@ pub(crate) async fn register(
     )?;
     tracing::info!(target: "gateway_registration", address = registered.address(), "registered xmsg service");
     Ok(registered)
+}
+
+#[derive(Default)]
+struct Backoff {
+    attempts: u32,
+}
+
+impl Backoff {
+    fn next_with_sample(&mut self, sample: u8) -> Duration {
+        let ceiling = (1_000_u64 << self.attempts.min(5)).min(30_000);
+        self.attempts = self.attempts.saturating_add(1);
+        let floor = ceiling / 2;
+        Duration::from_millis(floor + (ceiling - floor) * u64::from(sample) / 255)
+    }
+
+    fn next(&mut self) -> Duration {
+        let mut sample = [128];
+        let _ = getrandom::fill(&mut sample);
+        self.next_with_sample(sample[0])
+    }
+}
+
+fn retryable_startup(error: &Error) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        Error::Registration(ClientError::Io(error)) => matches!(
+            error.kind(),
+            ErrorKind::NotFound
+                | ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof
+                | ErrorKind::Interrupted
+                | ErrorKind::NotConnected
+                | ErrorKind::WouldBlock
+                | ErrorKind::TimedOut
+        ),
+        Error::Registration(ClientError::Refused { code }) => code == "unavailable",
+        // The pinned client also reports a registration socket closed before a full response as Protocol.
+        Error::Registration(
+            ClientError::Timeout | ClientError::Disconnected | ClientError::Protocol,
+        ) => true,
+        _ => false,
+    }
+}
+
+pub(crate) async fn register_with_retry(
+    config: &XmsgConfig,
+    manifest: &DeploymentManifest,
+) -> Result<RegisteredService, Error> {
+    let mut backoff = Backoff::default();
+    loop {
+        match register(config, manifest).await {
+            Err(error) if retryable_startup(&error) => {
+                let delay = backoff.next();
+                tracing::warn!(target: "gateway_registration", delay_ms = delay.as_millis(),
+                    "waiting for the xmsg registration socket; MCP is not listening");
+                tokio::time::sleep(delay).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 pub(crate) struct Snapshot {
@@ -225,7 +295,7 @@ impl Session {
                     interval: ingress.capacity_log_interval,
                     last_sample: None,
                 });
-                let mut delay = Duration::from_secs(1);
+                let mut backoff = Backoff::default();
                 loop {
                     let bus = match current.node() {
                         Some(bus) => bus.to_owned(),
@@ -296,17 +366,16 @@ impl Session {
                         if let Err(error) = record_link(file.clone(), bus.clone(), false,custody_limits.clone(),None).await {
                             publish.send_replace(State::Unavailable(Arc::new(error)));
                             tokio::select! {
-                                _ = tokio::time::sleep(delay) => {},
+                                _ = tokio::time::sleep(backoff.next()) => {},
                                 _ = owner_stop.notified() => return,
                             }
-                            delay = (delay * 2).min(Duration::from_secs(30));
                             continue;
                         }
                         break;
                     }
                     loop {
                         tokio::select! {
-                            _ = tokio::time::sleep(delay) => {},
+                            _ = tokio::time::sleep(backoff.next()) => {},
                             _ = owner_stop.notified() => return,
                         }
                         let replacement = async {
@@ -322,14 +391,18 @@ impl Session {
                                 current = registered;
                                 observed_at = observation;
                                 publish.send_replace(State::Ready(snapshot));
-                                delay = Duration::from_secs(1);
+                                backoff = Backoff::default();
                                 break;
+                            }
+                            Err(error @ Error::RegistrationRefused { .. }) => {
+                                tracing::error!(error = %error, "xmsg registration stopped");
+                                publish.send_replace(State::Unavailable(Arc::new(error)));
+                                return;
                             }
                             Err(error) => {
                                 tracing::warn!(error = %error, "xmsg session unavailable");
                                 publish.send_replace(State::Unavailable(Arc::new(error)));
-                                delay = (delay * 2).min(Duration::from_secs(30));
-                            }
+                                }
                         }
                     }
                 }
@@ -417,6 +490,14 @@ impl Session {
                         },
                     ),
                     Error::Registration(_) => ("reconnecting", "registration_unavailable"),
+                    Error::RegistrationRefused { code } => {
+                        return serde_json::json!({
+                            "state":"blocked",
+                            "reason":"registration_refused",
+                            "code":code,
+                            "action":"Check daemon service authorization and the configured service name, then restart the gateway."
+                        });
+                    }
                     Error::Identity => ("blocked", "identity_unavailable"),
                     Error::Ledger => ("blocked", "ledger_unavailable"),
                 };
@@ -430,6 +511,19 @@ impl Session {
 mod tests {
     use super::*;
     use std::time::UNIX_EPOCH;
+
+    #[test]
+    fn retry_delays_jitter_and_keep_the_exponential_cap() {
+        let mut low = Backoff::default();
+        let mut high = Backoff::default();
+        for ceiling_ms in [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+            let low_delay = low.next_with_sample(0);
+            let high_delay = high.next_with_sample(255);
+            assert_ne!(low_delay, high_delay, "retry cadence has no jitter");
+            assert_eq!(low_delay, Duration::from_millis(ceiling_ms / 2));
+            assert_eq!(high_delay, Duration::from_millis(ceiling_ms));
+        }
+    }
 
     #[tokio::test]
     async fn startup_warns_when_an_enabled_exact_send_needs_strict_service_support() {

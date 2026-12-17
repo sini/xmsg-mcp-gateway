@@ -63,6 +63,8 @@ pub enum StartupError {
     ConnectionConfiguration,
     #[error("xmsg registration failed")]
     Registration(#[source] xmsg::client::ClientError),
+    #[error("xmsg registration refused ({code}); check daemon service authorization and the service name")]
+    RegistrationRefused { code: String },
     #[error(transparent)]
     Manifest(#[from] ManifestError),
     #[error("messaging store is not ready: {0}")]
@@ -81,6 +83,7 @@ impl From<session::Error> for StartupError {
     fn from(error: session::Error) -> Self {
         match error {
             session::Error::Registration(error) => Self::Registration(error),
+            session::Error::RegistrationRefused { code } => Self::RegistrationRefused { code },
             session::Error::Manifest(error) => Self::Manifest(error),
             session::Error::Identity => Self::ConnectionConfiguration,
             session::Error::Ledger => Self::BusLedger,
@@ -93,7 +96,7 @@ pub(crate) async fn register_for_startup(
     manifest: &DeploymentManifest,
     store: &Store,
 ) -> Result<xmsg::client::RegisteredService, StartupError> {
-    let registered = session::register(config, manifest).await?;
+    let registered = session::register_with_retry(config, manifest).await?;
     use xmsg::client::CAP_STRICT_SERVICE_SEND;
 
     if !registered.supports_capability(CAP_STRICT_SERVICE_SEND)

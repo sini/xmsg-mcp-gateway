@@ -95,7 +95,21 @@ async fn serving_recovers_after_a_real_daemon_restart_without_consuming_mail() {
         "2",
         json!({"send":{"targets":["gateway@gateway.fixture"],"required_scope":"identity:read"},"reply":null}),
     );
-    let serving = fixture.serving().await;
+    node.stop();
+    let starting = Serving::from_owner_file(&fixture.config_file);
+    tokio::pin!(starting);
+    tokio::select! {
+        result = &mut starting => match result {
+            Err(error) => panic!("startup exited while the daemon was down: {error}"),
+            Ok(_) => panic!("startup became ready while the daemon was down"),
+        },
+        _ = tokio::time::sleep(std::time::Duration::from_millis(180)) => {}
+    }
+    node.restart(&binary).await;
+    let serving = tokio::time::timeout(std::time::Duration::from_secs(10), starting)
+        .await
+        .expect("startup did not recover its registration")
+        .unwrap();
     let send = |request_id: &str| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"request_id":request_id,"to":"gateway@gateway.fixture","text":"restart test"}}});
     let (status, before, _) =
         serving_fixture::request(&serving, "good-token", send("before-restart")).await;
@@ -504,19 +518,71 @@ async fn invalid_service_names_refuse_at_configuration_load() {
 #[tokio::test]
 #[ignore = "requires the revision-verified private daemon in the wiring profile"]
 async fn registration_failure_never_degrades_to_identity_only() {
-    let node = real_node::Node::start(&real_node::pinned_binary()).await;
-    let mut fixture = migrated_fixture(&node);
-    fixture.config["messaging"]["xmsg"]["register_socket"] =
-        json!(fixture.keys._directory.path().join("missing.sock"));
-    save(&fixture);
+    use std::time::Duration;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixListener;
+
+    async fn refuse(listener: &UnixListener) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            stream.read_line(&mut String::new()).await.unwrap();
+            stream
+                .get_mut()
+                .write_all(b"{\"status\":\"error\",\"error\":\"denied\"}\n")
+                .await
+                .unwrap();
+        })
+        .await
+        .expect("expected a registration attempt");
+    }
+
+    let mut node = real_node::Node::start(&real_node::pinned_binary()).await;
+    let fixture = migrated_fixture(&node);
+    let serving = fixture.serving().await;
+    node.stop();
+    if node.config.register_socket.exists() {
+        std::fs::remove_file(&node.config.register_socket).unwrap();
+    }
+    let listener = UnixListener::bind(&node.config.register_socket).unwrap();
+    refuse(&listener).await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, response, _) =
+                serving_fixture::request(&serving, "good-token", serving_fixture::Fixture::call())
+                    .await;
+            let status = &response["result"]["structuredContent"]["messaging_status"];
+            if status["reason"] == "registration_refused" {
+                assert_eq!(status["state"], "blocked");
+                assert_eq!(status["code"], "denied");
+                assert!(status["action"].as_str().unwrap().contains("authorization"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("explicit registration refusal was not reported as terminal");
     assert!(
-        matches!(
-            Serving::from_owner_file(&fixture.config_file).await,
-            Err(StartupError::Registration(_))
-        ),
-        "registration failure reached the router"
+        tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .is_err(),
+        "gateway retried after an explicit registration refusal"
     );
-    cli_refuses(&fixture).await;
+
+    let (result, ()) = tokio::join!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            Serving::from_owner_file(&fixture.config_file),
+        ),
+        refuse(&listener),
+    );
+    assert!(matches!(
+        result.expect("explicit startup refusal entered retry"),
+        Err(StartupError::RegistrationRefused { code }) if code == "denied"
+    ));
+    tokio::join!(cli_refuses(&fixture), refuse(&listener));
     println!("gateway-wiring-complete:registration-failure");
 }
 

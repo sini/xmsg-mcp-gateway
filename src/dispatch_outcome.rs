@@ -119,6 +119,7 @@ pub(crate) fn broker(error: &outbound::Error, confirmed: bool) -> (&'static str,
 pub(crate) fn session(error: &session::Error) -> &'static str {
     match error {
         session::Error::Registration(e) => client(e),
+        session::Error::RegistrationRefused { .. } => "registration_refused",
         session::Error::Manifest(_) => "manifest",
         session::Error::Identity => "identity",
         session::Error::Ledger => "store_database",
