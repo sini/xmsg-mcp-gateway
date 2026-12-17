@@ -537,8 +537,31 @@ async fn registration_failure_never_degrades_to_identity_only() {
         .expect("expected a registration attempt");
     }
 
-    let mut node = real_node::Node::start(&real_node::pinned_binary()).await;
+    let binary = real_node::pinned_binary();
+    let mut node = real_node::Node::start(&binary).await;
     let fixture = migrated_fixture(&node);
+    node.stop();
+    if node.config.register_socket.exists() {
+        std::fs::remove_file(&node.config.register_socket).unwrap();
+    }
+    let listener = std::sync::Arc::new(UnixListener::bind(&node.config.register_socket).unwrap());
+    let startup_listener = listener.clone();
+    let startup_reply = tokio::spawn(async move { refuse(&startup_listener).await });
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        Serving::from_owner_file(&fixture.config_file),
+    )
+    .await
+    .expect("explicit startup refusal entered retry");
+    assert!(
+        matches!(result, Err(StartupError::RegistrationRefused { code }) if code == "denied"),
+        "registration failure reached the router or lost the daemon refusal"
+    );
+    startup_reply.await.unwrap();
+    tokio::join!(cli_refuses(&fixture), refuse(&listener));
+    drop(listener);
+
+    node.restart(&binary).await;
     let serving = fixture.serving().await;
     node.stop();
     if node.config.register_socket.exists() {
@@ -571,18 +594,6 @@ async fn registration_failure_never_degrades_to_identity_only() {
         "gateway retried after an explicit registration refusal"
     );
 
-    let (result, ()) = tokio::join!(
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            Serving::from_owner_file(&fixture.config_file),
-        ),
-        refuse(&listener),
-    );
-    assert!(matches!(
-        result.expect("explicit startup refusal entered retry"),
-        Err(StartupError::RegistrationRefused { code }) if code == "denied"
-    ));
-    tokio::join!(cli_refuses(&fixture), refuse(&listener));
     println!("gateway-wiring-complete:registration-failure");
 }
 
