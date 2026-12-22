@@ -381,6 +381,7 @@ async fn retired_send_and_reply_ids_refuse_changed_and_cross_operation_retries_a
     let (fixture, mut store, verifier) = authority();
     policy(&mut store, &target);
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     let incoming = owned_message(&mut store, &mut service, &receiver).await;
     for (id, operation) in [
         ("send-id", send("send-id", &target, "first send")),
@@ -472,6 +473,7 @@ async fn successful_gist_retirement_reclaims_quota_without_reexecuting_old_ids()
     let (fixture, mut store, verifier) = authority();
     policy(&mut store, &target);
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     let mut configured = limits();
     configured.max_reservations = 1;
     let arguments = serde_json::json!({"request_id":"gist-id","id":"abc","body":"one comment"});
@@ -595,6 +597,7 @@ async fn retirement_cannot_remove_an_inflight_accepted_operation_under_its_servi
     let (fixture, mut store, verifier) = authority();
     policy(&mut store, &target);
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     let verifier = std::sync::Arc::new(verifier);
     let operation_verifier = verifier.clone();
     let file = fixture.store_file.clone();
