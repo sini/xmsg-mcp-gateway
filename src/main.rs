@@ -85,6 +85,10 @@ enum Command {
         #[arg(long)]
         if_needed: bool,
     },
+    MigratePeerIdentity {
+        #[arg(long)]
+        if_needed: bool,
+    },
     MigrateProfiles {
         #[arg(long)]
         if_needed: bool,
@@ -146,6 +150,8 @@ enum Command {
 enum CommandError {
     #[error(transparent)]
     AuthorizationServer(#[from] xmsg_mcp_gateway::authorization_server::Error),
+    #[error(transparent)]
+    PeerIdentity(#[from] xmsg_mcp_gateway::peer_identity::Error),
     #[error("--state is required for owner grant commands")]
     MissingState,
     #[error("--key-file is required when Events migration is needed")]
@@ -341,6 +347,17 @@ async fn run(cli: Cli) -> Result<(), CommandError> {
             }
             store.migrate_authorization_server()?;
             println!("authorization server schema migrated");
+        }
+        (Some(state), Command::MigratePeerIdentity { if_needed }) => {
+            let mut store = Store::open(&state)?;
+            if if_needed
+                && store.migration_applied(xmsg_mcp_gateway::grants::Migration::PeerIdentity)?
+            {
+                println!("already migrated");
+                return Ok(());
+            }
+            store.migrate_peer_identity()?;
+            println!("peer identity schema migrated");
         }
         (Some(state), Command::MigrateProfiles { if_needed }) => {
             let mut store = Store::open(&state)?;

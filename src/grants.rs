@@ -85,6 +85,7 @@ pub enum Migration {
     Profiles,
     Attachments,
     AuthorizationServer,
+    PeerIdentity,
 }
 
 pub struct Store {
@@ -178,7 +179,7 @@ impl Store {
         })
     }
 
-    fn validate_connection(connection: &Connection) -> Result<(), Error> {
+    pub(crate) fn validate_connection(connection: &Connection) -> Result<(), Error> {
         let application: i64 =
             connection.pragma_query_value(None, "application_id", |r| r.get(0))?;
         let version: i64 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -270,6 +271,7 @@ impl Store {
             Migration::AuthorizationServer => {
                 version >= crate::authorization_server::SCHEMA_VERSION
             }
+            Migration::PeerIdentity => self.peer_identity_migrated()?,
         })
     }
 
@@ -294,6 +296,7 @@ impl Store {
                 Migration::AuthorizationServer,
                 "migrate-authorization-server",
             ),
+            (Migration::PeerIdentity, "migrate-peer-identity"),
         ] {
             if !self.migration_applied(migration)? {
                 pending.push(command);

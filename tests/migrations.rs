@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 use xmsg_mcp_gateway::grants::Store;
 
-const COMMANDS: [&str; 8] = [
+const COMMANDS: [&str; 9] = [
     "migrate-custody",
     "migrate-custody-summaries",
     "migrate-outbound",
@@ -11,6 +11,7 @@ const COMMANDS: [&str; 8] = [
     "migrate-profiles",
     "migrate-attachments",
     "migrate-authorization-server",
+    "migrate-peer-identity",
 ];
 fn run(file: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_xmsg-mcp-gateway"))
@@ -58,6 +59,9 @@ fn complete(file: &Path, key: &Path) {
         .status
         .success());
     assert!(run(file, &["migrate-authorization-server", "--if-needed"])
+        .status
+        .success());
+    assert!(run(file, &["migrate-peer-identity", "--if-needed"])
         .status
         .success());
 }
@@ -118,6 +122,9 @@ fn if_needed_chain_migrates_and_all_completed_commands_are_byte_identical_noops(
         .status
         .success());
     assert!(run(&file, &["migrate-authorization-server", "--if-needed"])
+        .status
+        .success());
+    assert!(run(&file, &["migrate-peer-identity", "--if-needed"])
         .status
         .success());
     for command in COMMANDS {
@@ -250,7 +257,7 @@ fn migrations_pending_matches_shared_predicates_without_writes() {
             "inspection wrote state"
         );
     };
-    inspect(b"migrate-custody\nmigrate-outbound\nmigrate-retirement\nmigrate-custody-summaries\nmigrate-events\nmigrate-profiles\nmigrate-attachments\nmigrate-authorization-server\n", 10);
+    inspect(b"migrate-custody\nmigrate-outbound\nmigrate-retirement\nmigrate-custody-summaries\nmigrate-events\nmigrate-profiles\nmigrate-attachments\nmigrate-authorization-server\nmigrate-peer-identity\n", 10);
     std::fs::remove_file(&file).unwrap();
     complete(&file, &key(dir.path()));
     inspect(b"", 0);
@@ -362,7 +369,8 @@ fn migrations_pending_keeps_one_readonly_snapshot_during_migration() {
             "migrate-events",
             "migrate-profiles",
             "migrate-attachments",
-            "migrate-authorization-server"
+            "migrate-authorization-server",
+            "migrate-peer-identity"
         ]
     );
 }
@@ -383,7 +391,11 @@ fn attachment_marker_and_as_migrations_work_in_both_orders_and_preserve_metadata
             .unwrap();
         assert_eq!(
             store.pending_migrations().unwrap(),
-            ["migrate-attachments", "migrate-authorization-server"]
+            [
+                "migrate-attachments",
+                "migrate-authorization-server",
+                "migrate-peer-identity"
+            ]
         );
         if !attachments_first {
             store.migrate_authorization_server().unwrap();
@@ -947,7 +959,7 @@ fn migrations_pending_cli_preserves_hot_journal_before_rollback_and_reports_pend
         "{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert_eq!(result.stdout, b"migrate-custody\nmigrate-outbound\nmigrate-retirement\nmigrate-custody-summaries\nmigrate-events\nmigrate-profiles\nmigrate-attachments\nmigrate-authorization-server\n");
+    assert_eq!(result.stdout, b"migrate-custody\nmigrate-outbound\nmigrate-retirement\nmigrate-custody-summaries\nmigrate-events\nmigrate-profiles\nmigrate-attachments\nmigrate-authorization-server\nmigrate-peer-identity\n");
     let c =
         rusqlite::Connection::open_with_flags(&file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();

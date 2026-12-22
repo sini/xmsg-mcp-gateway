@@ -8,6 +8,7 @@ mod deadline;
 mod dispatch_outcome;
 mod event_diagnostic;
 pub mod grants;
+pub mod peer_identity;
 mod reads;
 pub mod serving;
 mod session;
