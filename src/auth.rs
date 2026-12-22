@@ -162,18 +162,24 @@ impl Verifier {
         if configs.is_empty() || configs.len() > MAX_PROFILES {
             return Err(Error::Configuration);
         }
-        let first = &configs[0];
         for (index, config) in configs.iter().enumerate() {
-            if config.service != first.service
-                || config.resource != first.resource
-                || configs[..index].iter().any(|prior| {
-                    prior.issuer == config.issuer
-                        && prior.hosted_client == config.hosted_client
-                        && (prior.audience.as_deref().unwrap_or(&prior.resource)
-                            == config.audience.as_deref().unwrap_or(&config.resource)
-                            || prior.subject == config.subject)
-                })
-            {
+            if configs[..index].iter().any(|prior| {
+                let same_route = prior.issuer == config.issuer
+                    && prior.hosted_client == config.hosted_client
+                    && prior.audience.as_deref().unwrap_or(&prior.resource)
+                        == config.audience.as_deref().unwrap_or(&config.resource);
+                let same_binding = prior.service == config.service
+                    && prior.issuer == config.issuer
+                    && prior.resource == config.resource
+                    && prior.subject == config.subject
+                    && prior.hosted_client == config.hosted_client;
+                let same_service_subject = prior.service == config.service
+                    && prior.resource == config.resource
+                    && prior.issuer == config.issuer
+                    && prior.hosted_client == config.hosted_client
+                    && prior.subject == config.subject;
+                same_route || same_binding || same_service_subject
+            }) {
                 return Err(Error::Configuration);
             }
         }
@@ -636,12 +642,10 @@ impl Verifier {
                 .iter()
                 .any(|binding| binding == &server.binding)
             || self.profiles.iter().any(|p| {
-                p.config.service != server.binding.service
-                    || p.config.resource != server.binding.resource
-                    || (p.config.issuer == server.binding.issuer
-                        && p.config.hosted_client == server.binding.hosted_client
-                        && p.config.audience.as_deref().unwrap_or(&p.config.resource)
-                            == server.binding.resource)
+                p.config.issuer == server.binding.issuer
+                    && p.config.hosted_client == server.binding.hosted_client
+                    && p.config.audience.as_deref().unwrap_or(&p.config.resource)
+                        == server.binding.resource
             })
         {
             return Err(Error::Configuration);

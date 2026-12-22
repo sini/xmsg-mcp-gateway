@@ -429,15 +429,21 @@ fn profile_configuration_rejects_ambiguity_and_preserves_legacy_opaque() {
     other_resource.resource = "https://other.example/mcp".into();
     other_resource.issuer = "https://other.example".into();
     assert!(
-        Verifier::from_profiles(vec![ca(), other_resource]).is_err(),
-        "mixed resource accepted"
+        Verifier::from_profiles(vec![ca(), other_resource]).is_ok(),
+        "mixed resource with distinct routing key must be accepted"
     );
     let mut other_service = ca();
     other_service.service = "different-service".into();
     other_service.issuer = "https://other.example".into();
     assert!(
-        Verifier::from_profiles(vec![ca(), other_service]).is_err(),
-        "mixed service accepted"
+        Verifier::from_profiles(vec![ca(), other_service]).is_ok(),
+        "mixed service with distinct routing key must be accepted"
+    );
+    let mut mixed_collision = ca();
+    mixed_collision.service = "different-service".into();
+    assert!(
+        Verifier::from_profiles(vec![ca(), mixed_collision]).is_err(),
+        "different services sharing (issuer, client, audience) must still be refused"
     );
     let mut second_default = ca();
     second_default.issuer = "https://another.example".into();
@@ -480,4 +486,33 @@ fn azp_alias_routes_only_when_unambiguous() {
     alias["azp"] = json!("client-a");
     *a.response.lock().unwrap() = (200, alias.clone());
     assert!(runtime().block_on(verifier.verify(&token(&alias))).is_ok());
+}
+
+#[test]
+fn distinct_service_and_resource_profiles_select_by_issuer_client_audience() {
+    let dot = Server::new("https://issuer-dot.example", "client-dot", "aud-dot");
+    let gemini = Server::new("https://issuer-gem.example", "client-gem", "aud-gem");
+    let mut cfg_dot = dot.config("https://issuer-dot.example", "client-dot", "aud-dot");
+    cfg_dot.service = "dot-gateway".into();
+    cfg_dot.resource = "https://dot.example/mcp".into();
+    let mut cfg_gem = gemini.config("https://issuer-gem.example", "client-gem", "aud-gem");
+    cfg_gem.service = "gemini-gateway".into();
+    cfg_gem.resource = "https://gemini.example/mcp".into();
+    let verifier = Verifier::from_profiles(vec![cfg_dot, cfg_gem]).unwrap();
+
+    let dot_claims = claims("https://issuer-dot.example", "client-dot", "aud-dot");
+    let gem_claims = claims("https://issuer-gem.example", "client-gem", "aud-gem");
+    *dot.response.lock().unwrap() = (200, dot_claims.clone());
+    *gemini.response.lock().unwrap() = (200, gem_claims.clone());
+
+    let rt = runtime();
+    let id_dot = rt.block_on(verifier.verify(&token(&dot_claims))).unwrap();
+    assert_eq!(id_dot.service(), "dot-gateway");
+    assert_eq!(id_dot.resource(), "https://dot.example/mcp");
+    assert_eq!(id_dot.hosted_client(), "client-dot");
+
+    let id_gem = rt.block_on(verifier.verify(&token(&gem_claims))).unwrap();
+    assert_eq!(id_gem.service(), "gemini-gateway");
+    assert_eq!(id_gem.resource(), "https://gemini.example/mcp");
+    assert_eq!(id_gem.hosted_client(), "client-gem");
 }
