@@ -956,7 +956,7 @@
         "^read\\-response\\-id: GREEN baseline / RED intended$",
         "^broker\\-expired\\-unknown: GREEN baseline / RED intended$"
       ],
-      "script_sha256": "9de2b602765b4fbf93f64ddb135f5d760026253b428620dbee7d26d717c2aa58"
+      "script_sha256": "150466a36a2db639c937ca2e12c2a4b9279b2dfc705e8193b5fe945ea7583479"
     },
     {
       "id": "reservation_acceptance",
