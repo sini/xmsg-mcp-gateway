@@ -73,6 +73,7 @@ fn migrated_fixture(node: &real_node::Node) -> serving_fixture::Fixture {
     owner(&fixture, &["migrate-custody"]);
     owner(&fixture, &["migrate-outbound"]);
     owner(&fixture, &["migrate-retirement"]);
+    owner(&fixture, &["migrate-outbound-owner"]);
     configure(&mut fixture, node);
     fixture
 }
@@ -619,6 +620,7 @@ async fn messaging_requires_explicit_migration_and_a_complete_budget() {
         ))
     ));
     owner(&fixture, &["migrate-retirement"]);
+    owner(&fixture, &["migrate-outbound-owner"]);
     fixture.config["request_timeout_ms"] = json!(10000);
     save(&fixture);
     assert!(
@@ -650,6 +652,7 @@ async fn absent_messaging_is_identity_only_and_partial_messaging_is_not() {
     owner(&fixture, &["migrate-custody"]);
     owner(&fixture, &["migrate-outbound"]);
     owner(&fixture, &["migrate-retirement"]);
+    owner(&fixture, &["migrate-outbound-owner"]);
     configure(&mut fixture, &node);
     let present = serving_fixture::Probe::default();
     drop(
@@ -706,6 +709,7 @@ async fn real_mcp_send_keeps_request_identity_and_owner_policy() {
     owner(&fixture, &["migrate-custody"]);
     owner(&fixture, &["migrate-outbound"]);
     owner(&fixture, &["migrate-retirement"]);
+    owner(&fixture, &["migrate-outbound-owner"]);
     policy(
         &fixture,
         "2",
@@ -814,6 +818,7 @@ async fn cancelling_a_handler_does_not_cancel_the_accepted_operation() {
     owner(&fixture, &["migrate-custody"]);
     owner(&fixture, &["migrate-outbound"]);
     owner(&fixture, &["migrate-retirement"]);
+    owner(&fixture, &["migrate-outbound-owner"]);
     policy(
         &fixture,
         "2",
