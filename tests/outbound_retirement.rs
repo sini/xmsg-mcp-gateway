@@ -176,7 +176,6 @@ fn retirement_migration_is_explicit_preserves_legacy_pairs_and_does_not_skip_eve
         timestamp + 60,
     );
     store.migrate_retirement().unwrap();
-    store.migrate_outbound_owner().unwrap();
     let sql = rusqlite::Connection::open(&file).unwrap();
     assert_eq!(
         sql.pragma_query_value::<i64, _>(None, "user_version", |r| r.get(0))
@@ -248,7 +247,6 @@ fn retirement_requires_both_windows_and_keeps_a_bodyless_witness_across_reopen()
         timestamp + 60,
     );
     store.migrate_retirement().unwrap();
-    store.migrate_outbound_owner().unwrap();
     let sql = rusqlite::Connection::open(&file).unwrap();
     sql.execute(
         "UPDATE outbound_reservations SET recovery_until=?1",
@@ -309,7 +307,6 @@ fn retirement_archive_failure_rolls_back_before_reclaiming_original_content() {
         2,
     );
     store.migrate_retirement().unwrap();
-    store.migrate_outbound_owner().unwrap();
     expire(&file, "atomic");
     let sql = rusqlite::Connection::open(&file).unwrap();
     sql.execute_batch("CREATE TRIGGER fail_archive BEFORE INSERT ON outbound_retired BEGIN SELECT RAISE(ABORT, 'forced archive failure'); END;").unwrap();
@@ -384,7 +381,6 @@ async fn retired_send_and_reply_ids_refuse_changed_and_cross_operation_retries_a
     let (fixture, mut store, verifier) = authority();
     policy(&mut store, &target);
     store.migrate_retirement().unwrap();
-    store.migrate_outbound_owner().unwrap();
     let incoming = owned_message(&mut store, &mut service, &receiver).await;
     for (id, operation) in [
         ("send-id", send("send-id", &target, "first send")),
@@ -476,7 +472,6 @@ async fn successful_gist_retirement_reclaims_quota_without_reexecuting_old_ids()
     let (fixture, mut store, verifier) = authority();
     policy(&mut store, &target);
     store.migrate_retirement().unwrap();
-    store.migrate_outbound_owner().unwrap();
     let mut configured = limits();
     configured.max_reservations = 1;
     let arguments = serde_json::json!({"request_id":"gist-id","id":"abc","body":"one comment"});
@@ -600,7 +595,6 @@ async fn retirement_cannot_remove_an_inflight_accepted_operation_under_its_servi
     let (fixture, mut store, verifier) = authority();
     policy(&mut store, &target);
     store.migrate_retirement().unwrap();
-    store.migrate_outbound_owner().unwrap();
     let verifier = std::sync::Arc::new(verifier);
     let operation_verifier = verifier.clone();
     let file = fixture.store_file.clone();
@@ -672,7 +666,6 @@ fn retirement_rejects_short_recovery_and_never_reopens_archived_ids_on_config_gr
     let (_directory, file, mut store) = bare_store();
     seed(&file, "never-reopen", "send", "retired bytes", 1, 2);
     store.migrate_retirement().unwrap();
-    store.migrate_outbound_owner().unwrap();
     expire(&file, "never-reopen");
     let mut invalid = limits();
     invalid.result_recovery_secs = invalid.dedup_lifetime_secs - 1;
@@ -741,7 +734,6 @@ fn process_crash_before_retirement_commit_preserves_the_original_and_recovery() 
             2,
         );
         store.migrate_retirement().unwrap();
-        store.migrate_outbound_owner().unwrap();
         expire(&file, "crash-retire");
         let marker = directory.path().join("cut");
         let document = directory.path().join("child.json");
