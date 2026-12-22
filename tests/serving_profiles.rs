@@ -61,6 +61,7 @@ async fn add_events(fixture: &mut Fixture) -> tokio::task::JoinHandle<()> {
     store.migrate_outbound().unwrap();
     store.migrate_events(&key).unwrap();
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     fixture.config["request_timeout_ms"] = json!(60000);
     fixture.config["events"] =
         json!({"grant_id":"grant", "key_file":key_file, "dispatch_timeout_ms":13000});

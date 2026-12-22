@@ -59,6 +59,7 @@ async fn setup_list_bus_with_paging(policy: Policy, page: bool) -> (fixture::Fix
     store.migrate_custody().unwrap();
     store.migrate_outbound().unwrap();
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     store.set_outbound_policy("grant", 2, &policy).unwrap();
 
     let register = directory.join("register.sock");
@@ -930,6 +931,7 @@ fn set_outbound_policy_accepts_empty_send_targets_and_refuses_empty_reply_target
     store.migrate_custody().unwrap();
     store.migrate_outbound().unwrap();
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
 
     let empty_send_file = directory.join("empty-send-policy.json");
     fixture::private_file(

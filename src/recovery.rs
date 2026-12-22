@@ -79,12 +79,8 @@ pub(crate) fn dispatch(
     match request {
         Request::Status(args) => {
             crate::outbound::RequestId::parse(&args.request_id).map_err(|_| Error::Arguments)?;
-            let owner = crate::custody::fingerprint(&[
-                identity.service(),
-                identity.issuer(),
-                identity.resource(),
-                identity.subject(),
-            ]);
+            store.require_outbound_owner_ready()?;
+            let owner = crate::outbound::outbound_owner(identity, &authority.grant_id)?;
             if store.outbound_recovery_expired(
                 &owner,
                 &args.request_id,

@@ -90,6 +90,7 @@ impl Mailbox {
         store.migrate_custody().unwrap();
         store.migrate_outbound().unwrap();
         store.migrate_retirement().unwrap();
+        store.migrate_outbound_owner().unwrap();
         provider.config["request_timeout_ms"] = json!(40000);
         provider.config["messaging"] = json!({
             "xmsg":{"service":config.service,"expected_node":config.expected_node,"daemon_uid":config.daemon_uid,

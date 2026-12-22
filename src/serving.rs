@@ -594,6 +594,9 @@ impl Serving {
             store
                 .require_retirement_ready()
                 .map_err(StartupError::Store)?;
+            store
+                .require_outbound_owner_ready()
+                .map_err(StartupError::Store)?;
             let limits = outbound::Limits {
                 dedup_lifetime_secs: i64::try_from(messaging.manifest.idempotency_ttl_secs)
                     .map_err(|_| ManifestError::DedupLifetime)?,

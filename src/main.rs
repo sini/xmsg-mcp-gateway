@@ -89,6 +89,10 @@ enum Command {
         #[arg(long)]
         if_needed: bool,
     },
+    MigrateOutboundOwner {
+        #[arg(long)]
+        if_needed: bool,
+    },
     MigrateProfiles {
         #[arg(long)]
         if_needed: bool,
@@ -358,6 +362,17 @@ async fn run(cli: Cli) -> Result<(), CommandError> {
             }
             store.migrate_peer_identity()?;
             println!("peer identity schema migrated");
+        }
+        (Some(state), Command::MigrateOutboundOwner { if_needed }) => {
+            let mut store = Store::open(&state)?;
+            if if_needed
+                && store.migration_applied(xmsg_mcp_gateway::grants::Migration::OutboundOwner)?
+            {
+                println!("already migrated");
+                return Ok(());
+            }
+            store.migrate_outbound_owner()?;
+            println!("outbound owner key migrated");
         }
         (Some(state), Command::MigrateProfiles { if_needed }) => {
             let mut store = Store::open(&state)?;

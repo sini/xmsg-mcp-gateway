@@ -51,16 +51,22 @@ fn seed_artemis_legacy_state(state: &std::path::Path) {
         [],
     )
     .unwrap();
+    let legacy_owner = xmsg_mcp_gateway::outbound::legacy_outbound_owner(
+        &b.service,
+        &b.issuer,
+        &b.resource,
+        &b.subject,
+    );
     conn.execute(
         "INSERT INTO outbound_reservations(owner, operation, request_id, payload_hash, sender, grant_id, grant_revision, idempotency_key, target, correlation, framed_text, created_at, retry_until, state, receipt)
-         VALUES('owner-artemis', 'send', 'req-1', 'hash-1', 'xmsg-gateway@xmsg-gateway.xmsg-gateway', 'grant-artemis', 1, 'idem-1', 'peer@node', NULL, 'hi', 100, 9999999999, 'confirmed', '{\"id\":\"m1\"}')",
-        [],
+         VALUES(?1, 'send', 'req-1', 'hash-1', 'xmsg-gateway@xmsg-gateway.xmsg-gateway', 'grant-artemis', 1, 'idem-1', 'peer@node', NULL, 'hi', 100, 9999999999, 'confirmed', '{\"id\":\"m1\"}')",
+        [&legacy_owner],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO outbound_retired(owner, request_id, sender, grant_id)
-         VALUES('owner-artemis', 'req-0', 'xmsg-gateway@xmsg-gateway.xmsg-gateway', 'grant-artemis')",
-        [],
+         VALUES(?1, 'req-0', 'xmsg-gateway@xmsg-gateway.xmsg-gateway', 'grant-artemis')",
+        [&legacy_owner],
     )
     .unwrap();
     conn.execute(
@@ -84,9 +90,10 @@ fn existing_peer_migration_binds_all_state_and_replays_across_restart_and_rollba
 
     assert_eq!(
         store.pending_migrations().unwrap(),
-        vec!["migrate-peer-identity"]
+        vec!["migrate-peer-identity", "migrate-outbound-owner"]
     );
     store.migrate_peer_identity().unwrap();
+    store.migrate_outbound_owner().unwrap();
     assert!(store.pending_migrations().unwrap().is_empty());
     assert!(store.migration_applied(Migration::PeerIdentity).unwrap());
 

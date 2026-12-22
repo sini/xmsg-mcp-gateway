@@ -86,6 +86,7 @@ pub enum Migration {
     Attachments,
     AuthorizationServer,
     PeerIdentity,
+    OutboundOwner,
 }
 
 pub struct Store {
@@ -272,6 +273,7 @@ impl Store {
                 version >= crate::authorization_server::SCHEMA_VERSION
             }
             Migration::PeerIdentity => self.peer_identity_migrated()?,
+            Migration::OutboundOwner => self.outbound_owner_migrated()?,
         })
     }
 
@@ -297,6 +299,7 @@ impl Store {
                 "migrate-authorization-server",
             ),
             (Migration::PeerIdentity, "migrate-peer-identity"),
+            (Migration::OutboundOwner, "migrate-outbound-owner"),
         ] {
             if !self.migration_applied(migration)? {
                 pending.push(command);

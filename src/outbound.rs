@@ -205,6 +205,275 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn outbound_owner_migrated(&self) -> Result<bool, GrantError> {
+        let marker: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_owner_schema')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !marker {
+            return Ok(false);
+        }
+        let versions: Vec<i64> = self
+            .connection
+            .prepare("SELECT version FROM outbound_owner_schema")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        if versions != [1] {
+            return Err(GrantError::InvalidStore);
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn require_outbound_owner_ready(&self) -> Result<(), Error> {
+        if !self.outbound_owner_migrated()? {
+            return Err(Error::MigrationRequired);
+        }
+        Ok(())
+    }
+
+    pub fn migrate_outbound_owner(&mut self) -> Result<(), Error> {
+        self.require_outbound_ready()?;
+        self.require_retirement_ready()?;
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let already: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='outbound_owner_schema')",
+            [],
+            |row| row.get(0),
+        )?;
+        if already {
+            return Err(GrantError::InvalidStore.into());
+        }
+
+        let owner_for_grant = |grant_id: &str, expected_old: &str| -> Result<String, Error> {
+            let row: Option<(String, String, String, String, String)> = tx
+                .query_row(
+                    "SELECT service, issuer, resource, subject, hosted_client FROM grants WHERE id=?1",
+                    [grant_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((service, issuer, resource, subject, hosted_client)) = row else {
+                return Err(GrantError::InvalidStore.into());
+            };
+            if service.is_empty()
+                || issuer.is_empty()
+                || resource.is_empty()
+                || subject.is_empty()
+                || hosted_client.is_empty()
+                || grant_id.is_empty()
+            {
+                return Err(GrantError::InvalidStore.into());
+            }
+            if expected_old != legacy_outbound_owner(&service, &issuer, &resource, &subject) {
+                return Err(GrantError::InvalidStore.into());
+            }
+            Ok(outbound_owner_parts(
+                &service,
+                &issuer,
+                &resource,
+                &subject,
+                &hosted_client,
+                grant_id,
+            ))
+        };
+
+        let mut reservation_updates: Vec<(String, String, String)> = Vec::new();
+        {
+            let mut stmt =
+                tx.prepare("SELECT DISTINCT owner, grant_id FROM outbound_reservations")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (old_owner, grant_id) = row?;
+                let new_owner = owner_for_grant(&grant_id, &old_owner)?;
+                reservation_updates.push((old_owner, grant_id, new_owner));
+            }
+        }
+
+        let mut retired_updates: Vec<(String, String, String)> = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT DISTINCT owner, grant_id FROM outbound_retired")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (old_owner, grant_id) = row?;
+                let new_owner = owner_for_grant(&grant_id, &old_owner)?;
+                retired_updates.push((old_owner, grant_id, new_owner));
+            }
+        }
+
+        let mut fence_replacements: Vec<(String, String, Vec<String>)> = Vec::new();
+        {
+            let mut stmt = tx.prepare("SELECT owner, request_id FROM outbound_request_fences")?;
+            let fences = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (old_owner, request_id) in fences {
+                let mut gstmt = tx.prepare(
+                    "SELECT grant_id FROM outbound_reservations WHERE owner=?1 AND request_id=?2
+                     UNION
+                     SELECT grant_id FROM outbound_retired WHERE owner=?1 AND request_id=?2",
+                )?;
+                let grant_ids = gstmt
+                    .query_map(params![old_owner, request_id], |r| r.get::<_, String>(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let new_owners = if !grant_ids.is_empty() {
+                    let mut owners = Vec::with_capacity(grant_ids.len());
+                    for grant_id in grant_ids {
+                        owners.push(owner_for_grant(&grant_id, &old_owner)?);
+                    }
+                    owners
+                } else {
+                    let mut all_grants = tx.prepare(
+                        "SELECT id, service, issuer, resource, subject, hosted_client FROM grants",
+                    )?;
+                    let mut matched = Vec::new();
+                    for g in all_grants.query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ))
+                    })? {
+                        let (id, service, issuer, resource, subject, hosted_client) = g?;
+                        if legacy_outbound_owner(&service, &issuer, &resource, &subject)
+                            == old_owner
+                        {
+                            if service.is_empty()
+                                || issuer.is_empty()
+                                || resource.is_empty()
+                                || subject.is_empty()
+                                || hosted_client.is_empty()
+                                || id.is_empty()
+                            {
+                                return Err(GrantError::InvalidStore.into());
+                            }
+                            matched.push(outbound_owner_parts(
+                                &service,
+                                &issuer,
+                                &resource,
+                                &subject,
+                                &hosted_client,
+                                &id,
+                            ));
+                        }
+                    }
+                    if matched.len() != 1 {
+                        return Err(GrantError::InvalidStore.into());
+                    }
+                    matched
+                };
+                fence_replacements.push((old_owner, request_id, new_owners));
+            }
+        }
+
+        let has_peer_reservations: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_outbound_reservations')",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_peer_retired: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='peer_outbound_retired')",
+            [],
+            |r| r.get(0),
+        )?;
+
+        if has_peer_reservations {
+            let mut peer_res_updates: Vec<(String, String, String, String)> = Vec::new();
+            let mut stmt = tx.prepare(
+                "SELECT p.owner, p.operation, p.request_id, r.grant_id
+                 FROM peer_outbound_reservations p
+                 JOIN outbound_reservations r
+                   ON r.owner = p.owner AND r.operation = p.operation AND r.request_id = p.request_id",
+            )?;
+            for row in stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })? {
+                let (old_owner, operation, request_id, grant_id) = row?;
+                let new_owner = owner_for_grant(&grant_id, &old_owner)?;
+                peer_res_updates.push((old_owner, operation, request_id, new_owner));
+            }
+            drop(stmt);
+            for (old_owner, operation, request_id, new_owner) in peer_res_updates {
+                tx.execute(
+                    "UPDATE peer_outbound_reservations SET owner=?1 WHERE owner=?2 AND operation=?3 AND request_id=?4",
+                    params![new_owner, old_owner, operation, request_id],
+                )?;
+            }
+        }
+
+        if has_peer_retired {
+            let mut peer_ret_updates: Vec<(String, String, String)> = Vec::new();
+            let mut stmt = tx.prepare(
+                "SELECT DISTINCT p.owner, p.request_id, r.grant_id
+                 FROM peer_outbound_retired p
+                 JOIN outbound_retired r
+                   ON r.owner = p.owner AND r.request_id = p.request_id",
+            )?;
+            for row in stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })? {
+                let (old_owner, request_id, grant_id) = row?;
+                let new_owner = owner_for_grant(&grant_id, &old_owner)?;
+                peer_ret_updates.push((old_owner, request_id, new_owner));
+            }
+            drop(stmt);
+            for (old_owner, request_id, new_owner) in peer_ret_updates {
+                tx.execute(
+                    "UPDATE peer_outbound_retired SET owner=?1 WHERE owner=?2 AND request_id=?3",
+                    params![new_owner, old_owner, request_id],
+                )?;
+            }
+        }
+
+        for (old_owner, grant_id, new_owner) in reservation_updates {
+            tx.execute(
+                "UPDATE outbound_reservations SET owner=?1 WHERE owner=?2 AND grant_id=?3",
+                params![new_owner, old_owner, grant_id],
+            )?;
+        }
+        for (old_owner, grant_id, new_owner) in retired_updates {
+            tx.execute(
+                "UPDATE outbound_retired SET owner=?1 WHERE owner=?2 AND grant_id=?3",
+                params![new_owner, old_owner, grant_id],
+            )?;
+        }
+        for (old_owner, request_id, new_owners) in fence_replacements {
+            tx.execute(
+                "DELETE FROM outbound_request_fences WHERE owner=?1 AND request_id=?2",
+                params![old_owner, request_id],
+            )?;
+            for new_owner in new_owners {
+                tx.execute(
+                    "INSERT OR IGNORE INTO outbound_request_fences(owner, request_id) VALUES(?1, ?2)",
+                    params![new_owner, request_id],
+                )?;
+            }
+        }
+
+        tx.execute_batch(
+            "CREATE TABLE outbound_owner_schema(version INTEGER PRIMARY KEY CHECK(version=1));
+             INSERT INTO outbound_owner_schema VALUES(1);",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_outbound_policy(
         &mut self,
         id: &str,
@@ -1257,6 +1526,44 @@ pub(crate) async fn dispatch_selected(
     .await
 }
 
+pub fn legacy_outbound_owner(service: &str, issuer: &str, resource: &str, subject: &str) -> String {
+    crate::custody::fingerprint(&[service, issuer, resource, subject])
+}
+
+pub fn outbound_owner_parts(
+    service: &str,
+    issuer: &str,
+    resource: &str,
+    subject: &str,
+    hosted_client: &str,
+    grant_id: &str,
+) -> String {
+    crate::custody::fingerprint(&[service, issuer, resource, subject, hosted_client, grant_id])
+}
+
+pub(crate) fn outbound_owner(
+    identity: &crate::auth::VerifiedIdentity,
+    grant_id: &str,
+) -> Result<String, Error> {
+    if identity.service().is_empty()
+        || identity.issuer().is_empty()
+        || identity.resource().is_empty()
+        || identity.subject().is_empty()
+        || identity.hosted_client().is_empty()
+        || grant_id.is_empty()
+    {
+        return Err(Error::Denied);
+    }
+    Ok(outbound_owner_parts(
+        identity.service(),
+        identity.issuer(),
+        identity.resource(),
+        identity.subject(),
+        identity.hosted_client(),
+        grant_id,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_on_connection(
     store: &mut Store,
@@ -1271,6 +1578,7 @@ async fn dispatch_on_connection(
 ) -> Result<Outcome, Error> {
     store.require_outbound_ready()?;
     store.require_retirement_ready()?;
+    store.require_outbound_owner_ready()?;
     limits.validate()?;
     let identity = context.identity();
     let initial_grant = context.authority();
@@ -1296,12 +1604,7 @@ async fn dispatch_on_connection(
     };
     let prepared = crate::attachments::prepare(inputs, cap)?;
     let references: Vec<_> = prepared.iter().map(|file| file.reference.clone()).collect();
-    let owner = crate::custody::fingerprint(&[
-        identity.service(),
-        identity.issuer(),
-        identity.resource(),
-        identity.subject(),
-    ]);
+    let owner = outbound_owner(identity, &initial_grant.grant_id)?;
     let (operation, raw_id, _) = request.parts();
     if store.outbound_id_retired(&owner, raw_id.as_str())?
         && store.reservation(&owner, operation, raw_id)?.is_none()

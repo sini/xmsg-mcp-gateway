@@ -57,6 +57,7 @@ impl Bus {
         store.migrate_custody().unwrap();
         store.migrate_outbound().unwrap();
         store.migrate_retirement().unwrap();
+        store.migrate_outbound_owner().unwrap();
         store.migrate_attachments().unwrap();
         let permission = Permission {
             targets: ["receiver@node".into()].into(),

@@ -160,6 +160,7 @@ async fn real_mcp_leaf_genie_bridge_scrubs_and_consumes_guard_rewrite() {
     store.migrate_custody().unwrap();
     store.migrate_outbound().unwrap();
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     store.migrate_events(&key).unwrap();
     store
         .set_outbound_policy(

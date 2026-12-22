@@ -140,17 +140,11 @@ async fn responsibility_ack_is_owned_idempotent_contiguous_and_independent_of_su
 #[tokio::test]
 async fn uncertain_status_never_submits_or_reserves_and_scopes_both_operations() {
     let setup = Setup::new();
-    Store::open(&setup.provider.store_file)
-        .unwrap()
-        .migrate_retirement()
-        .unwrap();
+    let mut store = Store::open(&setup.provider.store_file).unwrap();
+    store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     let identity = setup.verifier.verify("good-token").await.unwrap();
-    let owner = crate::custody::fingerprint(&[
-        identity.service(),
-        identity.issuer(),
-        identity.resource(),
-        identity.subject(),
-    ]);
+    let owner = crate::outbound::outbound_owner(&identity, "grant").unwrap();
     for (operation, state, until) in [("send", "pending", i64::MAX), ("reply", "unknown", 1)] {
         setup.db().execute("INSERT INTO outbound_reservations(owner,operation,request_id,payload_hash,sender,grant_id,grant_revision,idempotency_key,target,framed_text,created_at,retry_until,state) VALUES (?1,?2,'request','hash','dot@bus','grant',2,?2,'svc:receiver@peer','body',1,?3,?4)",params![owner,operation,until,state]).unwrap();
     }
@@ -420,12 +414,8 @@ async fn retired_status_is_distinct_owned_and_does_not_expose_receipts() {
     let identity = setup.verifier.verify("good-token").await.unwrap();
     let mut store = Store::open(&setup.provider.store_file).unwrap();
     store.migrate_retirement().unwrap();
-    let owner = crate::custody::fingerprint(&[
-        identity.service(),
-        identity.issuer(),
-        identity.resource(),
-        identity.subject(),
-    ]);
+    store.migrate_outbound_owner().unwrap();
+    let owner = crate::outbound::outbound_owner(&identity, "grant").unwrap();
     store.connection.execute("INSERT INTO outbound_retired(owner,request_id,sender,grant_id) VALUES (?1,'retired','dot@bus','grant'),(?1,'foreign','other@bus','grant')", [&owner]).unwrap();
     let read = |id: &str| {
         dispatch(
@@ -474,12 +464,8 @@ async fn status_refuses_uninitialized_legacy_cutoffs_and_hides_expired_live_rece
     let identity = setup.verifier.verify("good-token").await.unwrap();
     let mut store = Store::open(&setup.provider.store_file).unwrap();
     store.migrate_retirement().unwrap();
-    let owner = crate::custody::fingerprint(&[
-        identity.service(),
-        identity.issuer(),
-        identity.resource(),
-        identity.subject(),
-    ]);
+    store.migrate_outbound_owner().unwrap();
+    let owner = crate::outbound::outbound_owner(&identity, "grant").unwrap();
     store.connection.execute("INSERT INTO outbound_reservations(owner,operation,request_id,payload_hash,sender,grant_id,grant_revision,idempotency_key,target,framed_text,created_at,retry_until,state,receipt) VALUES (?1,'send','legacy','hash','dot@bus','grant',2,'legacy','svc:receiver@peer','body',1,1,'confirmed','{\"sensitive\":\"receipt\"}')", [&owner]).unwrap();
     let read = || {
         dispatch(

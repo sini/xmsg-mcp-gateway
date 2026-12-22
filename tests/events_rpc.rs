@@ -86,6 +86,7 @@ impl Setup {
         store.migrate_custody().unwrap();
         store.migrate_outbound().unwrap();
         store.migrate_retirement().unwrap();
+        store.migrate_outbound_owner().unwrap();
         store.migrate_events(&key).unwrap();
         let callback = Arc::new(Callback {
             calls: AtomicUsize::new(0),

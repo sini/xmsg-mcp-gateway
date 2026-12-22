@@ -574,6 +574,7 @@ fn final_complete_recheck_never_publishes_or_prunes_after_waiting() {
             migrated.migrate_attachments().unwrap();
             migrated.migrate_authorization_server().unwrap();
             migrated.migrate_peer_identity().unwrap();
+            migrated.migrate_outbound_owner().unwrap();
         }))
     });
     let result = store.backup_if_pending(&root, keep(1));

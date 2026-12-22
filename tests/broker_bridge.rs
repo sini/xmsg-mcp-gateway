@@ -91,6 +91,7 @@ async fn setup_with_list_delay(
     store.migrate_custody().unwrap();
     store.migrate_outbound().unwrap();
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     store.migrate_events(&key).unwrap();
     store
         .set_outbound_policy(

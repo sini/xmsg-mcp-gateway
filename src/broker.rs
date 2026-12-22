@@ -275,12 +275,8 @@ pub(crate) fn lookup(
         Some(policy) => policy.clone(),
         None => store.outbound_policy(&authority.grant_id)?,
     };
-    let owner = crate::custody::fingerprint(&[
-        identity.service(),
-        identity.issuer(),
-        identity.resource(),
-        identity.subject(),
-    ]);
+    store.require_outbound_owner_ready()?;
+    let owner = crate::outbound::outbound_owner(identity, &authority.grant_id)?;
     if store.outbound_recovery_expired(&owner, request_id, mailbox, &authority.grant_id, limits)? {
         return Ok(None);
     }
@@ -367,6 +363,7 @@ mod tests {
         let identity = setup.verifier.verify("good-token").await.unwrap();
         let mut store = Store::open(&setup.provider.store_file).unwrap();
         store.migrate_retirement().unwrap();
+        store.migrate_outbound_owner().unwrap();
         store
             .set_outbound_policy(
                 "grant",
@@ -380,12 +377,7 @@ mod tests {
                 },
             )
             .unwrap();
-        let owner = crate::custody::fingerprint(&[
-            identity.service(),
-            identity.issuer(),
-            identity.resource(),
-            identity.subject(),
-        ]);
+        let owner = crate::outbound::outbound_owner(&identity, "grant").unwrap();
         let receipt =
             serde_json::to_string(&crate::outbound::Receipt::Send(xmsg::client::SendResult {
                 message_id: "request-wire".into(),
@@ -626,12 +618,7 @@ mod tests {
             i64::MAX,
         );
         assert!(read(&setup, &identity, &config, 65536).is_some());
-        let owner = crate::custody::fingerprint(&[
-            identity.service(),
-            identity.issuer(),
-            identity.resource(),
-            identity.subject(),
-        ]);
+        let owner = crate::outbound::outbound_owner(&identity, "grant").unwrap();
         setup.db().execute("INSERT INTO outbound_retired(owner,request_id,sender,grant_id) VALUES (?1,'read-1','dot@bus','grant')", [&owner]).unwrap();
         assert!(
             read(&setup, &identity, &config, 65536).is_some(),

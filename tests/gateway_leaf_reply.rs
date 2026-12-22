@@ -114,6 +114,7 @@ async fn mcp_leaf_send_reply_enters_owned_custody_with_attested_origin() {
     store.migrate_custody().unwrap();
     store.migrate_outbound().unwrap();
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     store.migrate_attachments().unwrap();
     store.migrate_events(&key).unwrap();
     store

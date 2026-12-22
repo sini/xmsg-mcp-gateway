@@ -198,6 +198,7 @@ async fn subscribe_logs_content_free_outcomes_for_accept_and_all_refusal_classes
     store.migrate_custody().unwrap();
     store.migrate_outbound().unwrap();
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     store.migrate_events(&key).unwrap();
     drop(store);
 
@@ -578,6 +579,7 @@ async fn serving_malformed_subscribe_params_logs_bad_arguments_without_leaks() {
     store.migrate_custody().unwrap();
     store.migrate_outbound().unwrap();
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     let key = EventKey::load(&key_file).unwrap();
     store.migrate_events(&key).unwrap();
     drop(store);

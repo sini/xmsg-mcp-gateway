@@ -192,6 +192,10 @@ fn profile_migration_preserves_the_remaining_migration_chain() {
     store.require_profiles_ready().unwrap();
     assert_eq!(
         store.pending_migrations().unwrap(),
-        ["migrate-authorization-server", "migrate-peer-identity"]
+        [
+            "migrate-authorization-server",
+            "migrate-peer-identity",
+            "migrate-outbound-owner"
+        ]
     );
 }

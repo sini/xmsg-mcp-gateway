@@ -68,6 +68,7 @@ fn authority() -> (serving_fixture::Fixture, Store, Verifier) {
     store.migrate_custody().unwrap();
     store.migrate_outbound().unwrap();
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     (fixture, store, verifier)
 }
 
@@ -126,6 +127,7 @@ async fn same_request_reuses_receipt_and_changed_payload_conflicts() {
         "outbound dispatch accepted an unmigrated store: retirement required at schema 3"
     );
     store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
     assert!(
         matches!(
             dispatch(

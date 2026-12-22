@@ -51,6 +51,7 @@ impl Setup {
         store.migrate_custody().unwrap();
         store.migrate_outbound().unwrap();
         store.migrate_retirement().unwrap();
+        store.migrate_outbound_owner().unwrap();
         store
             .migrate_events(&crate::event_store::EventKey::load(&key).unwrap())
             .unwrap();
@@ -2935,12 +2936,7 @@ async fn admitted_status_retains_reservation_metadata_but_not_custody_authority(
     let pair = setup.pair();
     let verifier = crate::auth::Verifier::local_only(setup.server.clone(), true);
     let identity = verifier.verify(&pair.access_token).await.unwrap();
-    let owner = crate::custody::fingerprint(&[
-        identity.service(),
-        identity.issuer(),
-        identity.resource(),
-        identity.subject(),
-    ]);
+    let owner = crate::outbound::outbound_owner(&identity, "local").unwrap();
     let at = setup.clock.wall();
     setup.db().execute("INSERT INTO outbound_reservations(owner,operation,request_id,payload_hash,sender,grant_id,grant_revision,idempotency_key,target,framed_text,created_at,retry_until,state,receipt,recovery_until) VALUES(?1,'send','status-admitted','hash','gateway@bus','local',2,'key','receiver@peer','message',?2,?3,'confirmed','{\"message_id\":\"receipt\"}',?3)",rusqlite::params![owner,at,at+86400]).unwrap();
     setup

@@ -85,6 +85,7 @@ async fn foreign_pending_and_confirmed_reservations_are_denied_before_reverifica
             store.migrate_custody().unwrap();
             store.migrate_outbound().unwrap();
             store.migrate_retirement().unwrap();
+            store.migrate_outbound_owner().unwrap();
             store.enroll("second-grant", &other).unwrap();
             store.set_enabled("second-grant", 1, true).unwrap();
             let policy = Policy {
@@ -134,11 +135,21 @@ async fn foreign_pending_and_confirmed_reservations_are_denied_before_reverifica
             });
             let registration = config.register().await.unwrap();
             let endpoint = Endpoint::from_registered(&registration).unwrap();
-            let owner = fingerprint(&[
+            let own_owner = fingerprint(&[
                 &fixture.binding.service,
                 &fixture.binding.issuer,
                 &fixture.binding.resource,
                 &fixture.binding.subject,
+                &fixture.binding.hosted_client,
+                "grant",
+            ]);
+            let other_owner = fingerprint(&[
+                &other.service,
+                &other.issuer,
+                &other.resource,
+                &other.subject,
+                &other.hosted_client,
+                "second-grant",
             ]);
             let payload = fingerprint(&["send", "receiver@peer", "", "original"]);
             let receipt = Receipt::Send(xmsg::client::SendResult {
@@ -153,11 +164,12 @@ async fn foreign_pending_and_confirmed_reservations_are_denied_before_reverifica
                 .as_secs() as i64;
             let db = rusqlite::Connection::open(&fixture.store_file).unwrap();
             db.execute(
-                "INSERT INTO outbound_request_fences VALUES(?1,'same-id')",
-                [&owner],
+                "INSERT INTO outbound_request_fences VALUES(?1,'same-id'),(?2,'same-id')",
+                [&own_owner, &other_owner],
             )
             .unwrap();
-            db.execute("INSERT INTO outbound_reservations(owner,operation,request_id,payload_hash,sender,grant_id,grant_revision,idempotency_key,target,framed_text,created_at,retry_until,state,receipt,recovery_until) VALUES(?1,'send','same-id',?2,'gateway@fixture','grant',3,'original-key','receiver@peer','original',?3,?4,?5,?6,?4)", rusqlite::params![owner,payload,at,at+86400,if confirmed { "confirmed" } else { "pending" },encoded_receipt]).unwrap();
+            db.execute("INSERT INTO outbound_reservations(owner,operation,request_id,payload_hash,sender,grant_id,grant_revision,idempotency_key,target,framed_text,created_at,retry_until,state,receipt,recovery_until) VALUES(?1,'send','same-id',?2,'gateway@fixture','grant',3,'original-key','receiver@peer','original',?3,?4,?5,?6,?4)", rusqlite::params![own_owner,payload,at,at+86400,if confirmed { "confirmed" } else { "pending" },encoded_receipt]).unwrap();
+            db.execute("INSERT INTO outbound_reservations(owner,operation,request_id,payload_hash,sender,grant_id,grant_revision,idempotency_key,target,framed_text,created_at,retry_until,state,receipt,recovery_until) VALUES(?1,'send','same-id',?2,'gateway@fixture','grant',3,'foreign-key','receiver@peer','original',?3,?4,?5,?6,?4)", rusqlite::params![other_owner,payload,at,at+86400,if confirmed { "confirmed" } else { "pending" },encoded_receipt]).unwrap();
             let request = Request::Send(SendArguments {
                 attachments: vec![],
                 request_id: RequestId::parse("same-id").unwrap(),
