@@ -347,7 +347,7 @@ fn migrations_pending_keeps_one_readonly_snapshot_during_migration() {
             .pending_migrations()
             .unwrap()
             .len(),
-        8
+        9
     );
     primed_tx.send(()).unwrap();
     selected_rx.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -355,7 +355,7 @@ fn migrations_pending_keeps_one_readonly_snapshot_during_migration() {
     release_tx.send(()).unwrap();
     assert_eq!(
         inspector.join().unwrap().len(),
-        8,
+        9,
         "mixed migration snapshots"
     );
     assert_eq!(
@@ -430,6 +430,7 @@ fn attachment_marker_and_as_migrations_work_in_both_orders_and_preserve_metadata
             let column:(String,i64,String)=db.query_row("SELECT type,[notnull],dflt_value FROM pragma_table_info(?1) WHERE name='attachments'",[table],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
             assert_eq!(column, ("TEXT".into(), 1, "'[]'".into()));
         }
+        store.migrate_peer_identity().unwrap();
         assert!(Store::open(&file)
             .unwrap()
             .pending_migrations()
