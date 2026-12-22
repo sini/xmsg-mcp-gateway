@@ -185,25 +185,31 @@ CASES = [
         (Edit("src/auth.rs", "configs.len() > MAX_PROFILES", "false"),),
     ),
     Case(
-        "canonical-resource",
+        "mixed-service-routing-collision",
         "multi_profile_identity",
         "profile_configuration_rejects_ambiguity_and_preserves_legacy_opaque",
         "tests/multi_profile_identity.rs",
-        (Edit("src/auth.rs", "config.resource != first.resource", "false"),),
-    ),
-    Case(
-        "canonical-service",
-        "multi_profile_identity",
-        "profile_configuration_rejects_ambiguity_and_preserves_legacy_opaque",
-        "tests/multi_profile_identity.rs",
-        (Edit("src/auth.rs", "config.service != first.service", "false"),),
+        (Edit("src/auth.rs", "same_route || same_binding || same_service_subject", "false"),),
     ),
     Case(
         "duplicate-grant",
         "multi_profile_identity",
         "profile_configuration_rejects_ambiguity_and_preserves_legacy_opaque",
         "tests/multi_profile_identity.rs",
-        (Edit("src/auth.rs", "|| prior.subject == config.subject", "|| false"),),
+        (
+            Edit(
+                "src/auth.rs",
+                "same_route || same_binding || same_service_subject",
+                "same_route",
+            ),
+        ),
+    ),
+    Case(
+        "distinct-service-selection",
+        "multi_profile_identity",
+        "distinct_service_and_resource_profiles_select_by_issuer_client_audience",
+        "tests/multi_profile_identity.rs",
+        (Edit("src/auth.rs", "claims.iss == profile.config.issuer", "false"),),
     ),
     Case(
         "duplicate-route",
@@ -213,7 +219,7 @@ CASES = [
         (
             Edit(
                 "src/auth.rs",
-                "prior.audience.as_deref().unwrap_or(&prior.resource)\n                            == config.audience.as_deref().unwrap_or(&config.resource)",
+                "prior.audience.as_deref().unwrap_or(&prior.resource)\n                        == config.audience.as_deref().unwrap_or(&config.resource)",
                 "false",
             ),
         ),

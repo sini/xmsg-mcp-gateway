@@ -1067,9 +1067,9 @@
         "authoritative-scopes",
         "two-opaque-defaults",
         "profile-cap",
-        "canonical-resource",
-        "canonical-service",
+        "mixed-service-routing-collision",
         "duplicate-grant",
+        "distinct-service-selection",
         "duplicate-route",
         "grant-membership",
         "grant-migration-required",
@@ -1152,7 +1152,7 @@
         "^g5-events RED 33-tool\\-scopes\\-profile-red:",
         "^g5-events GREEN 33-tool\\-scopes\\-profile-restored$"
       ],
-      "script_sha256": "12ef81cb4d5b94c6c9a107a7063fedd15d0c1e4c51231437bfe9b01fb5b74c2d"
+      "script_sha256": "aa77c7c2dfc64219e230ff16830c4b8cedad35210d44f3ab5fd0fedf9ec75f67"
     },
     {
       "id": "attachments",
