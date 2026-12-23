@@ -62,15 +62,15 @@ CASES = [
             STORE,
             "AND enabled=1",
             "AND enabled IN (0,1)",
-            "fn authority(",
-            "fn local_authority(",
+            "fn authority_for(",
+            "fn local_authority_for(",
         ),
     ),
     case(
         "code-pkce",
         "failed_exchange_rolls_back_code_use_but_successful_replay_revokes_family",
         Edit(
-            STORE, "challenge != expected", "false", "fn exchange(", "async fn refresh("
+            STORE, "challenge != expected", "false", "fn exchange_for_client(", "async fn refresh_for_client("
         ),
     ),
     case(
@@ -87,13 +87,13 @@ CASES = [
     case(
         "code-expiry",
         "code_expiry_and_revision_fence_fail_without_consumption",
-        Edit(STORE, "expires <= now", "false", "fn exchange(", "async fn refresh("),
+        Edit(STORE, "expires <= now", "false", "fn exchange_for_client(", "async fn refresh_for_client("),
         Edit(
             STORE,
             "AND expires_at>?2",
             "AND ?2 IS NOT NULL",
-            "fn exchange(",
-            "async fn refresh(",
+            "fn exchange_for_client(",
+            "async fn refresh_for_client(",
         ),
     ),
     case(
@@ -105,7 +105,7 @@ CASES = [
         "successor-use",
         "successor_access_use_prevents_lost_response_retry",
         Edit(
-            STORE, "used.is_some()", "false", "async fn refresh(", "fn rotation_limit("
+            STORE, "used.is_some()", "false", "async fn refresh_for_client(", "fn rotation_limit("
         ),
     ),
     case(
@@ -254,7 +254,7 @@ CASES += [
             STORE,
             "retried.is_some()",
             "false",
-            "async fn refresh(",
+            "async fn refresh_for_client(",
             "fn rotation_limit(",
         ),
     ),
@@ -265,8 +265,8 @@ CASES += [
             STORE,
             "WHERE id=?1",
             "WHERE ?1 IS NULL",
-            "fn exchange(",
-            "async fn refresh(",
+            "fn exchange_for_client(",
+            "async fn refresh_for_client(",
         ),
     ),
     case(
@@ -679,8 +679,8 @@ CASES += [
             STORE,
             "if used.is_some() {",
             "if false {",
-            "fn exchange(",
-            "async fn refresh(",
+            "fn exchange_for_client(",
+            "async fn refresh_for_client(",
         ),
         Edit(
             STORE,
@@ -877,7 +877,7 @@ CASES += [
             STORE,
             "let pair = self.pair(&tx, &f, now)?;",
             "let pair = self.pair(&tx, &f, if rotated.is_some() { f.refreshed } else { now })?;",
-            "async fn refresh(",
+            "async fn refresh_for_client(",
             "fn rotation_limit(",
         ),
     ),
