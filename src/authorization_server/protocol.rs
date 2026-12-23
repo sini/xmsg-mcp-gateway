@@ -88,7 +88,7 @@ fn secure(raw: &str) -> Result<Url, Error> {
     }
     Ok(url)
 }
-pub(crate) fn client(config: &ClientConfig) -> Result<String, Error> {
+pub(crate) fn client(config: &ClientConfig) -> Result<Option<String>, Error> {
     if config.id.is_empty()
         || config.id.len() > 2048
         || config.redirect_uris.is_empty()
@@ -113,7 +113,10 @@ pub(crate) fn client(config: &ClientConfig) -> Result<String, Error> {
             return Err(Error::Configuration);
         }
     }
-    let secret = private_text(&config.secret_file)?;
+    let Some(secret_file) = &config.secret_file else {
+        return Ok(None);
+    };
+    let secret = private_text(secret_file)?;
     if secret.len() != 43
         || !secret
             .bytes()
@@ -121,7 +124,7 @@ pub(crate) fn client(config: &ClientConfig) -> Result<String, Error> {
     {
         return Err(Error::Configuration);
     }
-    Ok(secret)
+    Ok(Some(secret))
 }
 pub(crate) fn validate_audience(raw: &str) -> Result<(), Error> {
     secure(raw)?;
@@ -226,10 +229,13 @@ impl Server {
         let actual = Sha256::digest(&actual);
         let mut matched = None;
         for client in &self.clients {
+            let Some(secret) = &client.secret else {
+                continue;
+            };
             let mut encoded_id = Url::parse("https://form.invalid").unwrap();
             encoded_id.query_pairs_mut().append_pair("", &client.id);
             let id = &encoded_id.query().unwrap()[1..];
-            let expected = format!("{id}:{}", client.secret);
+            let expected = format!("{id}:{secret}");
             let expected = Sha256::digest(expected.as_bytes());
             if expected
                 .iter()
@@ -476,16 +482,37 @@ impl Server {
             ("/oauth/authorize", "GET") => self.authorize(query),
             ("/oauth/callback", "GET") => self.callback(query).await,
             ("/oauth/token" | "/oauth/revoke", "POST") => {
-                let Some(client) = self.authenticate_client(authorization) else {
+                let unauthorized = || {
                     tracing::info!(target: "gateway_oauth_authentication", class = "invalid_client", "OAuth authentication refused");
-                    return Reply {
+                    Reply {
                         basic: true,
                         ..Reply::json(401, json!({"error":"invalid_client"}))
-                    };
+                    }
                 };
+                let auth_client = if authorization.is_some() {
+                    self.authenticate_client(authorization)
+                } else {
+                    None
+                };
+                if authorization.is_some() && auth_client.is_none() {
+                    return unauthorized();
+                }
                 match form(body) {
                     Err(error) => Err(error),
                     Ok(fields) => {
+                        let client = match auth_client {
+                            Some(c) => c,
+                            None => {
+                                let Some(c) = fields
+                                    .get("client_id")
+                                    .and_then(|id| self.client_by_id(id))
+                                    .filter(|c| c.secret.is_none())
+                                else {
+                                    return unauthorized();
+                                };
+                                c
+                            }
+                        };
                         if route == "/oauth/revoke" {
                             match fields.get("token") {
                                 Some(token) => self

@@ -56,14 +56,15 @@ pub enum ClientType {
 #[cfg_attr(test, derive(serde::Serialize))]
 pub struct ClientConfig {
     pub id: String,
-    pub secret_file: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_file: Option<PathBuf>,
     pub redirect_uris: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
-    #[serde(default)]
-    pub client_type: ClientType,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_type: Option<ClientType>,
     #[serde(default)]
     pub refresh_policy: RefreshPolicy,
 }
@@ -158,7 +159,7 @@ type LivenessBarrier = Arc<dyn Fn(i64, i64, Outcome) + Send + Sync>;
 
 pub(crate) struct RegisteredClient {
     pub(crate) id: String,
-    pub(crate) secret: String,
+    pub(crate) secret: Option<String>,
     pub(crate) redirect_uris: Vec<String>,
     pub(crate) scopes: Vec<String>,
     pub(crate) audience: String,
@@ -226,17 +227,24 @@ impl Server {
         }
         let mut seen_ids = std::collections::HashSet::new();
         let mut clients = Vec::with_capacity(raw_clients.len());
+        let mut has_primary = false;
         let mut primary_secret = None;
         for client_cfg in raw_clients {
             if !seen_ids.insert(client_cfg.id.clone()) {
                 return Err(Error::Configuration);
             }
-            if client_cfg.client_type == ClientType::Public
+            let secret = protocol::client(client_cfg)?;
+            let effective_type = match (client_cfg.client_type, secret.is_some()) {
+                (Some(ClientType::Confidential), false) => return Err(Error::Configuration),
+                (Some(explicit), _) => explicit,
+                (None, true) => ClientType::Confidential,
+                (None, false) => ClientType::Public,
+            };
+            if effective_type == ClientType::Public
                 && client_cfg.refresh_policy == RefreshPolicy::NonRotating
             {
                 return Err(Error::Configuration);
             }
-            let secret = protocol::client(client_cfg)?;
             if client_cfg
                 .scopes
                 .iter()
@@ -257,7 +265,8 @@ impl Server {
                 None => binding.resource.clone(),
             };
             if client_cfg.id == binding.hosted_client {
-                primary_secret = Some(secret.clone());
+                has_primary = true;
+                primary_secret = secret.clone();
             }
             clients.push(RegisteredClient {
                 id: client_cfg.id.clone(),
@@ -268,8 +277,11 @@ impl Server {
                 refresh_policy: client_cfg.refresh_policy,
             });
         }
+        if !has_primary {
+            return Err(Error::Configuration);
+        }
         #[cfg_attr(not(test), allow(unused_variables))]
-        let client_secret = primary_secret.ok_or(Error::Configuration)?;
+        let client_secret = primary_secret.unwrap_or_default();
         let upstream_verifier = crate::auth::Verifier::from_config(config.upstream.verify.clone())
             .map_err(|_| Error::Configuration)?;
         let upstream_client = provider_client(&config.upstream.verify)?;

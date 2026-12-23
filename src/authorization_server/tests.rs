@@ -6148,11 +6148,11 @@ async fn multi_client_tokens_are_isolated_with_distinct_scopes_and_refresh_polic
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     config.clients.push(ClientConfig {
         id: "gemini".into(),
-        secret_file: gemini_secret_file,
+        secret_file: Some(gemini_secret_file),
         redirect_uris: vec!["https://gemini.example/oauth/callback".into()],
         scopes: vec!["identity:read".into()],
         audience: Some("https://gateway.example/mcp".into()),
-        client_type: ClientType::Confidential,
+        client_type: Some(ClientType::Confidential),
         refresh_policy: RefreshPolicy::NonRotating,
     });
     setup.server = Server::from_config(
@@ -6353,11 +6353,11 @@ async fn multi_client_cross_client_code_refresh_revoke_and_redirect_isolation() 
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     config.clients.push(ClientConfig {
         id: "gemini".into(),
-        secret_file: gemini_secret_file,
+        secret_file: Some(gemini_secret_file),
         redirect_uris: vec!["https://gemini.example/oauth/callback".into()],
         scopes: vec!["identity:read".into()],
         audience: None,
-        client_type: ClientType::Confidential,
+        client_type: Some(ClientType::Confidential),
         refresh_policy: RefreshPolicy::Rotate,
     });
     setup.server = Server::from_config(
@@ -6511,11 +6511,11 @@ async fn single_client_config_restart_and_rollback_compatibility() {
         serde_json::from_value(serde_json::to_value(&legacy_config).unwrap()).unwrap();
     rollout_config.clients.push(ClientConfig {
         id: "gemini".into(),
-        secret_file: gemini_secret_file,
+        secret_file: Some(gemini_secret_file),
         redirect_uris: vec!["https://gemini.example/callback".into()],
         scopes: vec!["identity:read".into()],
         audience: None,
-        client_type: ClientType::Confidential,
+        client_type: Some(ClientType::Confidential),
         refresh_policy: RefreshPolicy::NonRotating,
     });
     let rollout_server = Server::from_config(
@@ -6550,24 +6550,70 @@ async fn single_client_config_restart_and_rollback_compatibility() {
     assert_eq!(gem_rejected.status, 400);
 }
 
-#[test]
-fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
+#[tokio::test]
+async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
     use std::os::unix::fs::PermissionsExt;
     let setup = Setup::new();
     let pub_secret = setup._files.path().join("pub-client");
     std::fs::write(&pub_secret, b"ddddddddddddddddddddddddddddddddddddddddddd").unwrap();
     std::fs::set_permissions(&pub_secret, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-    // Public client + non_rotating is refused at config validation (RFC 9700 §§2.2.2/4.14).
+    // 1. Explicit confidential without a credential is refused at load.
+    let mut conf_no_secret: Config =
+        serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
+    conf_no_secret.clients.push(ClientConfig {
+        id: "no-cred-conf".into(),
+        secret_file: None,
+        redirect_uris: vec!["https://cli.example/callback".into()],
+        scopes: vec![],
+        audience: None,
+        client_type: Some(ClientType::Confidential),
+        refresh_policy: RefreshPolicy::Rotate,
+    });
+    assert!(matches!(
+        Server::from_config(
+            conf_no_secret,
+            setup.server.file.clone(),
+            setup.server.binding.clone(),
+            setup.server.scopes.clone(),
+            setup.clock.clone(),
+        ),
+        Err(Error::Configuration)
+    ));
+
+    // 2. No credential + omitted client_type is treated as public -> non_rotating refused.
+    let mut no_cred_non_rot: Config =
+        serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
+    no_cred_non_rot.clients.push(ClientConfig {
+        id: "no-cred-pub".into(),
+        secret_file: None,
+        redirect_uris: vec!["https://cli.example/callback".into()],
+        scopes: vec![],
+        audience: None,
+        client_type: None,
+        refresh_policy: RefreshPolicy::NonRotating,
+    });
+    assert!(matches!(
+        Server::from_config(
+            no_cred_non_rot,
+            setup.server.file.clone(),
+            setup.server.binding.clone(),
+            setup.server.scopes.clone(),
+            setup.clock.clone(),
+        ),
+        Err(Error::Configuration)
+    ));
+
+    // 3. Explicit public + non_rotating is refused even if secret_file is present.
     let mut bad_config: Config =
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     bad_config.clients.push(ClientConfig {
         id: "public-cli".into(),
-        secret_file: pub_secret.clone(),
+        secret_file: Some(pub_secret.clone()),
         redirect_uris: vec!["https://cli.example/callback".into()],
         scopes: vec![],
         audience: None,
-        client_type: ClientType::Public,
+        client_type: Some(ClientType::Public),
         refresh_policy: RefreshPolicy::NonRotating,
     });
     assert!(matches!(
@@ -6581,37 +6627,16 @@ fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         Err(Error::Configuration)
     ));
 
-    // Public client + default Rotate is accepted.
-    let mut pub_rotate_config: Config =
-        serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
-    pub_rotate_config.clients.push(ClientConfig {
-        id: "public-cli".into(),
-        secret_file: pub_secret.clone(),
-        redirect_uris: vec!["https://cli.example/callback".into()],
-        scopes: vec![],
-        audience: None,
-        client_type: ClientType::Public,
-        refresh_policy: RefreshPolicy::Rotate,
-    });
-    assert!(Server::from_config(
-        pub_rotate_config,
-        setup.server.file.clone(),
-        setup.server.binding.clone(),
-        setup.server.scopes.clone(),
-        setup.clock.clone(),
-    )
-    .is_ok());
-
-    // Confidential client + non_rotating is accepted.
+    // 4. Secret present + omitted client_type stays confidential and allows non_rotating.
     let mut conf_non_rot_config: Config =
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     conf_non_rot_config.clients.push(ClientConfig {
         id: "conf-dot".into(),
-        secret_file: pub_secret,
+        secret_file: Some(pub_secret),
         redirect_uris: vec!["https://dot.example/callback".into()],
         scopes: vec![],
         audience: None,
-        client_type: ClientType::Confidential,
+        client_type: None,
         refresh_policy: RefreshPolicy::NonRotating,
     });
     assert!(Server::from_config(
@@ -6622,4 +6647,70 @@ fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         setup.clock.clone(),
     )
     .is_ok());
+
+    // 5. No credential + omitted client_type + default rotate works end-to-end as a public client.
+    let mut store = setup.server.store().unwrap();
+    let mut pub_binding = setup.server.binding.clone();
+    pub_binding.hosted_client = "public-cli".into();
+    store.enroll("pub-grant", &pub_binding).unwrap();
+    store.set_enabled("pub-grant", 1, true).unwrap();
+
+    let mut pub_rotate_config: Config =
+        serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
+    pub_rotate_config.clients.push(ClientConfig {
+        id: "public-cli".into(),
+        secret_file: None,
+        redirect_uris: vec!["https://cli.example/callback".into()],
+        scopes: vec![],
+        audience: None,
+        client_type: None,
+        refresh_policy: RefreshPolicy::Rotate,
+    });
+    let server = Server::from_config(
+        pub_rotate_config,
+        setup.server.file.clone(),
+        setup.server.binding.clone(),
+        setup.server.scopes.clone(),
+        setup.clock.clone(),
+    )
+    .unwrap();
+    let verifier = "v".repeat(43);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+    let pub_auth = server.local_authority_for("public-cli").unwrap();
+    let code = server
+        .issue_code_for_client(
+            "public-cli",
+            &pub_auth,
+            "https://cli.example/callback",
+            &challenge,
+            "identity:read events:subscribe",
+            "https://gateway.example/mcp",
+            setup.clock.wall(),
+        )
+        .unwrap();
+    let tok = server
+        .handle(
+            "/oauth/token",
+            "POST",
+            "",
+            None,
+            &format!(
+                "grant_type=authorization_code&client_id=public-cli&code={code}&redirect_uri=https%3A%2F%2Fcli.example%2Fcallback&code_verifier={verifier}"
+            ),
+        )
+        .await;
+    assert_eq!(tok.status, 200);
+    let rt1 = tok.body["refresh_token"].as_str().unwrap();
+    let refreshed = server
+        .handle(
+            "/oauth/token",
+            "POST",
+            "",
+            None,
+            &format!("grant_type=refresh_token&client_id=public-cli&refresh_token={rt1}"),
+        )
+        .await;
+    assert_eq!(refreshed.status, 200);
+    assert_ne!(refreshed.body["refresh_token"].as_str().unwrap(), rt1);
 }
