@@ -1735,7 +1735,7 @@
         "^backup\\-final\\-complete\\-recheck-red: exit=101 nonce=[0-9a-f]{32}$",
         "^backup\\-final\\-complete\\-recheck-green: exit=0 nonce=[0-9a-f]{32}$"
       ],
-      "script_sha256": "8c71496fd67408ebd01e30a395f0b4c40d1f1d4a50ecb46d49608aaef3d19a23"
+      "script_sha256": "f8b57d552f2db3820bb925aab67acc566717117ef77338e401fde80729f1e1be"
     },
     {
       "id": "migration_recovery_2",
@@ -1799,7 +1799,7 @@
         "^backup\\-newest\\-historical\\-retained-red: exit=101 nonce=[0-9a-f]{32}$",
         "^backup\\-newest\\-historical\\-retained-green: exit=0 nonce=[0-9a-f]{32}$"
       ],
-      "script_sha256": "8c71496fd67408ebd01e30a395f0b4c40d1f1d4a50ecb46d49608aaef3d19a23"
+      "script_sha256": "f8b57d552f2db3820bb925aab67acc566717117ef77338e401fde80729f1e1be"
     },
     {
       "id": "migration_recovery_3",
@@ -1863,7 +1863,7 @@
         "^backup\\-retention\\-private\\-file\\-mode-red: exit=101 nonce=[0-9a-f]{32}$",
         "^backup\\-retention\\-private\\-file\\-mode-green: exit=0 nonce=[0-9a-f]{32}$"
       ],
-      "script_sha256": "8c71496fd67408ebd01e30a395f0b4c40d1f1d4a50ecb46d49608aaef3d19a23"
+      "script_sha256": "f8b57d552f2db3820bb925aab67acc566717117ef77338e401fde80729f1e1be"
     }
   ]
 }

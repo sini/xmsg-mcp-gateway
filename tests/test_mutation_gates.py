@@ -204,6 +204,45 @@ class MutationGatesTests(unittest.TestCase):
             ):
                 runner.production_scope(source, start, start + len(needle))
 
+    def test_migration_witness_classifier_allows_60s_warning_only_with_assertion(self):
+        spec = importlib.util.spec_from_file_location(
+            "migration_classifier", ROOT / "scripts/migration_recovery_mutants.py"
+        )
+        runner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(runner)
+        test_name = "backup_if_pending_complete_store_has_no_backup_effects"
+        assertion = "a complete store must not create a backup directory"
+        with_60s_warning = (
+            f"running 1 test\n"
+            f"test {test_name} has been running for over 60 seconds\n"
+            f"test {test_name} ... FAILED\n"
+            f"thread '{test_name}' panicked at tests/migrations.rs:584:5:\n"
+            f"{assertion}\n"
+            f"test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 20 filtered out; finished in 61.19s\n"
+        ).encode()
+        self.assertEqual(
+            runner.classify_witness_outcome(
+                "red", 101, test_name, assertion, with_60s_warning
+            ),
+            "semantic_kill",
+        )
+        without_assertion = with_60s_warning.replace(assertion.encode(), b"other panic")
+        with self.assertRaisesRegex(RuntimeError, "wrong reason"):
+            runner.classify_witness_outcome(
+                "red", 101, test_name, assertion, without_assertion
+            )
+        real_timeout = (
+            f"running 1 test\n"
+            f"test {test_name} timed out after 120s\n"
+            f"test {test_name} ... FAILED\n"
+            f"{assertion}\n"
+            f"test result: FAILED. 0 passed; 1 failed;\n"
+        ).encode()
+        with self.assertRaisesRegex(RuntimeError, "timeout or hang"):
+            runner.classify_witness_outcome(
+                "red", 101, test_name, assertion, real_timeout
+            )
+
     def test_migration_recovery_requires_all_pairs_and_completion(self):
         shards = [
             next(s for s in self.suites if s["id"] == f"migration_recovery_{idx}")

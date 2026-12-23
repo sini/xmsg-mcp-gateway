@@ -390,6 +390,27 @@ def ci_main(shard=None):
     atomic_json(destination / "ci-bootstrap.json", receipt)
 
 
+def classify_witness_outcome(phase, returncode, qualified_test, assertion, output):
+    if any(
+        value in output.lower()
+        for value in [b"timed out", b"elapsed(", b"test-hang"]
+    ):
+        raise RuntimeError("timeout or hang is not a semantic kill")
+    if phase == "red":
+        failed = f"test {qualified_test} ... FAILED".encode()
+        if (
+            returncode != 101
+            or assertion.encode() not in output
+            or failed not in output
+            or b"1 failed" not in output
+        ):
+            raise RuntimeError("fault survived or failed for the wrong reason")
+        return "semantic_kill"
+    if returncode or b"1 passed" not in output:
+        raise RuntimeError("restored witness is not green")
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", type=Path, required=True)
@@ -842,23 +863,15 @@ def main():
         persist()
         if marker not in output:
             raise RuntimeError("compiled nonce was not observed in witness")
-        if any(
-            value in output.lower()
-            for value in [b"timed out", b"elapsed(", b"test-hang", b"running for over"]
-        ):
-            raise RuntimeError("timeout or hang is not a semantic kill")
-        if phase == "red":
-            failed = f"test {case['qualified_test']} ... FAILED".encode()
-            if (
-                result.returncode != 101
-                or not record["assertion_present"]
-                or failed not in output
-                or b"1 failed" not in output
-            ):
-                raise RuntimeError("fault survived or failed for the wrong reason")
-            record["outcome"] = "semantic_kill"
-        elif result.returncode or b"1 passed" not in output:
-            raise RuntimeError("restored witness is not green")
+        outcome = classify_witness_outcome(
+            phase,
+            result.returncode,
+            case["qualified_test"],
+            case["assertion"],
+            output,
+        )
+        if outcome is not None:
+            record["outcome"] = outcome
         retained = work / "executables" / stem
         retained.mkdir(parents=True)
         for key, item in artifacts.items():
