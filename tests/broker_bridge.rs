@@ -196,11 +196,7 @@ async fn setup_with_list_delay(
     fixture.config["events"] =
         json!({"grant_id":"grant","key_file":keyfile,"dispatch_timeout_ms":13000});
     fixture.config["broker"] = json!({"destination":"genie@node"});
-    let dispatch_timeout_ms = if auto_reply {
-        fixture::HAPPY_DISPATCH_TIMEOUT_MS
-    } else {
-        1000
-    };
+    let dispatch_timeout_ms = fixture::HAPPY_DISPATCH_TIMEOUT_MS;
     fixture.config["messaging"] = json!({"xmsg":{"service":"gateway","expected_node":"bus","daemon_uid":std::fs::metadata(directory).unwrap().uid(),"register_socket":register,"agent_socket":agent,"operation_timeout_ms":dispatch_timeout_ms},"manifest":{"reply_ttl_secs":604800,"idempotency_ttl_secs":604800,"svc_queue_cap":1000,"dedup_lifetime_secs":604800,"max_framed_bytes":65536},"result_recovery_secs":604800,"submission_timeout_ms":dispatch_timeout_ms,"max_reservations":100,"max_retained_bytes":1048576});
     fixture::private_file(
         &fixture.config_file,
@@ -432,16 +428,14 @@ async fn broker_wait_is_bounded_and_late_result_survives_reconnect_without_resub
     let content = &value["result"]["structuredContent"];
     assert_eq!(content["state"], "pending");
     assert!(
+        !matches!(content.get("receipt"), Some(Value::Null)),
+        "expected Confirmed/deadline wait path, got Pending: {content}"
+    );
+    assert!(
         started.elapsed() < std::time::Duration::from_secs(11),
         "call exceeded its ten-second total wait"
     );
-    if !matches!(content.get("receipt"), Some(Value::Null)) {
-        assert!(
-            started.elapsed() >= std::time::Duration::from_secs(9),
-            "confirmed wait returned early: {:?} ({content})",
-            started.elapsed()
-        );
-    }
+    assert!(started.elapsed() >= std::time::Duration::from_secs(9));
     drop(serving);
     let serving = Serving::from_owner_file(&fixture.config_file)
         .await
@@ -458,6 +452,94 @@ async fn broker_wait_is_bounded_and_late_result_survives_reconnect_without_resub
         bus.sends.load(Ordering::SeqCst),
         1,
         "late retry republished work"
+    );
+}
+
+#[tokio::test]
+async fn broker_pending_dispatch_returns_fast_and_reconnect_does_not_resubmit() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::Request;
+    use tower::ServiceExt;
+    use tracing::instrument::WithSubscriber;
+
+    let (fixture, bus) = setup_mode(false).await;
+    let serving = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+    let request = rpc(
+        "tools/call",
+        json!({"name":"gist_read","arguments":{"request_id":"late-pending","id":"abc"}}),
+    );
+    let file = fixture.store_file.clone();
+    let held_writer = Arc::new(Mutex::new(None::<rusqlite::Connection>));
+    let writer_slot = held_writer.clone();
+    let reached = Arc::new(AtomicUsize::new(0));
+    let count = reached.clone();
+    let barrier = outbound_observer::AtEvent::new("gateway_outbound_submitted", move || {
+        assert_eq!(count.fetch_add(1, Ordering::SeqCst), 0);
+        let connection = rusqlite::Connection::open(&file).unwrap();
+        connection
+            .busy_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
+        *writer_slot.lock().unwrap() = Some(connection);
+    });
+    let started = std::time::Instant::now();
+    let wire = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "gateway.example")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer good-token")
+        .body(Body::from(request.to_string()))
+        .unwrap();
+    let response = serving
+        .router()
+        .oneshot(wire)
+        .with_subscriber(barrier)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = to_bytes(response.into_body(), 100_000).await.unwrap();
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        reached.load(Ordering::SeqCst),
+        1,
+        "post-submission lock was not reached"
+    );
+    let content = &value["result"]["structuredContent"];
+    assert_eq!(content["state"], "pending");
+    assert_eq!(content["receipt"], Value::Null);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(9),
+        "pending path should return before the 10s wait loop: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(bus.sends.load(Ordering::SeqCst), 1);
+
+    drop(held_writer.lock().unwrap().take());
+    drop(serving);
+    let serving = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+    let body = json!({"thread":"bridge","acted":false,"reason":"bounded refusal","redactions":[]})
+        .to_string();
+    bus.pending.lock().unwrap().push_back(json!({"action":"deliver","messageId":"late-result-pending","fromName":"untrusted label","text":body,"envelope":"peer data","origin":{"id":null,"service":"genie","node":"node"},"inReplyTo":"request-wire"}));
+    let (_, value, _) = fixture::request(&serving, "good-token", request.clone()).await;
+    assert_eq!(
+        value["result"]["structuredContent"]["broker"]["result"]["reason"], "bounded refusal",
+        "{value}"
+    );
+    assert_eq!(bus.sends.load(Ordering::SeqCst), 2);
+    let (_, value, _) = fixture::request(&serving, "good-token", request).await;
+    assert_eq!(
+        value["result"]["structuredContent"]["broker"]["result"]["reason"], "bounded refusal",
+        "{value}"
+    );
+    assert_eq!(
+        bus.sends.load(Ordering::SeqCst),
+        2,
+        "confirmed retry republished work"
     );
 }
 
