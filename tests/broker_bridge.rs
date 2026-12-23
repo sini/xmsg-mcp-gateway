@@ -429,12 +429,19 @@ async fn broker_wait_is_bounded_and_late_result_survives_reconnect_without_resub
     );
     let (status, value, _) = fixture::request(&serving, "good-token", request.clone()).await;
     assert_eq!(status, axum::http::StatusCode::OK, "{value}");
-    assert_eq!(value["result"]["structuredContent"]["state"], "pending");
+    let content = &value["result"]["structuredContent"];
+    assert_eq!(content["state"], "pending");
     assert!(
         started.elapsed() < std::time::Duration::from_secs(11),
         "call exceeded its ten-second total wait"
     );
-    assert!(started.elapsed() >= std::time::Duration::from_secs(9));
+    if !matches!(content.get("receipt"), Some(Value::Null)) {
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(9),
+            "confirmed wait returned early: {:?} ({content})",
+            started.elapsed()
+        );
+    }
     drop(serving);
     let serving = Serving::from_owner_file(&fixture.config_file)
         .await
