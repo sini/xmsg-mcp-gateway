@@ -78,10 +78,10 @@ CASES = [
         "redirects_are_byte_exact_and_resource_mismatch_never_consumes_code",
         Edit(
             STORE,
-            "resource.is_some_and(|r| r != self.binding.resource)",
+            "resource.is_some_and(|r| r != client_audience)",
             "false",
-            "fn exchange(",
-            "async fn refresh(",
+            "fn exchange_for_client(",
+            "async fn refresh_for_client(",
         ),
     ),
     case(
@@ -188,7 +188,7 @@ CASES = [
     case(
         "client-secret",
         "exact_client_authentication_applies_to_token_and_revoke",
-        Edit(HTTP, "== 0", "== 0 || true", "fn authenticated(", "fn authorize("),
+        Edit(HTTP, "== 0", "== 0 || true", "fn authenticate_client(", "fn authorize("),
     ),
 ]
 
@@ -207,12 +207,20 @@ CASES += [
             STORE,
             'let access = random("xgw_at_")?;',
             'let access = random("xgw_at_")?; tracing::debug!(credential=access.as_str(),"unsafe secret");',
+            "fn pair(",
+            "fn access_for_existing_refresh(",
         ),
     ),
     case(
         "raw-access-storage",
         "authorization_flow_secret_census_covers_trace_sql_values_and_sqlite_file_bytes",
-        Edit(STORE, "hash(&access),f.id", "access,f.id"),
+        Edit(
+            STORE,
+            "hash(&access),f.id",
+            "access,f.id",
+            "fn pair(",
+            "fn access_for_existing_refresh(",
+        ),
         Edit(
             STORE,
             "let digest = hash(token);",
@@ -289,12 +297,16 @@ CASES += [
     case(
         "family-scope",
         "family_binding_scope_and_steady_state_readonly_admission_are_enforced",
-        Edit(STORE, "!scopes_cover(&f.scope, &self.scopes)", "false"),
+        Edit(STORE, "!scopes_cover(&f.scope, &client.scopes)", "false"),
     ),
     case(
         "family-client",
         "family_binding_scope_and_steady_state_readonly_admission_are_enforced",
-        Edit(STORE, "f.client != self.binding.hosted_client", "false"),
+        Edit(
+            STORE,
+            "let Some(client) = self.client_by_id(&f.client) else {\n            return Err(Error::InvalidGrant);\n        };",
+            "let client = self.client_by_id(&f.client).unwrap_or(&self.clients[0]);",
+        ),
     ),
     case(
         "family-subject",
@@ -304,7 +316,7 @@ CASES += [
     case(
         "family-resource",
         "family_binding_scope_and_steady_state_readonly_admission_are_enforced",
-        Edit(STORE, "f.resource != self.binding.resource", "false"),
+        Edit(STORE, "f.resource != client.audience", "false"),
     ),
     case(
         "cutover-acceptance",
@@ -397,19 +409,25 @@ CASES += [
     case(
         "code-revision",
         "code_expiry_and_revision_fence_fail_without_consumption",
-        Edit(STORE, "self.authority(&tx, &grant)?.revision != revision", "false"),
+        Edit(
+            STORE,
+            "self.authority_for(&tx, &grant, client_id)?.revision != revision",
+            "false",
+        ),
     ),
     case(
         "callback-revision",
         "pending_state_is_single_use_revision_bound_and_lost_on_restart",
-        Edit(STORE, "self.authority(&tx, &authority.grant_id)? != *authority", "false"),
+        Edit(
+            STORE,
+            "self.authority_for(&tx, &authority.grant_id, client_id)? != *authority",
+            "false",
+        ),
     ),
     case(
         "authorize-redirect",
         "all_redirect_difference_arms_refuse_and_token_redirect_is_bound_to_code",
-        Edit(
-            HTTP, "!self.config.client.redirect_uris.iter().any(|u| u == uri)", "false"
-        ),
+        Edit(HTTP, "!client.redirect_uris.iter().any(|u| u == uri)", "false"),
     ),
     case(
         "token-redirect",
@@ -868,8 +886,10 @@ CASES += [
         "eleven_rotations_plus_retry_fill_the_twelve_per_hour_budget",
         Edit(
             STORE,
-            '        tx.execute(\n            "INSERT INTO oauth_rotation_log VALUES(?1,?2)",\n            params![id, now],\n        )?;',
-            '        if rotated.is_none() { tx.execute("INSERT INTO oauth_rotation_log VALUES(?1,?2)", params![id,now])?; }',
+            '            tx.execute(\n                "INSERT INTO oauth_rotation_log VALUES(?1,?2)",\n                params![id, now],\n            )?;',
+            '            if rotated.is_none() { tx.execute("INSERT INTO oauth_rotation_log VALUES(?1,?2)", params![id,now])?; }',
+            "            let pair = self.pair(&tx, &f, now)?;",
+            "        };",
         ),
     ),
     case(
