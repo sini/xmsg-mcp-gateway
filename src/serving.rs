@@ -2354,7 +2354,12 @@ fn load_configuration(config_file: &Path) -> Result<Configuration, StartupError>
         }
     }
     if let Some(authorization) = &mut config.authorization_server {
-        resolve_profile_path(directory, &mut authorization.client.secret_file);
+        if let Some(client) = &mut authorization.client {
+            resolve_profile_path(directory, &mut client.secret_file);
+        }
+        for client in &mut authorization.clients {
+            resolve_profile_path(directory, &mut client.secret_file);
+        }
         resolve_profile_path(directory, &mut authorization.liveness.token_file);
         resolve_profile_path(
             directory,

@@ -1,4 +1,4 @@
-use super::{hash, private_text, random, ClientConfig, Error, Outcome, Server};
+use super::{hash, private_text, random, ClientConfig, Error, Outcome, RegisteredClient, Server};
 use base64::Engine;
 use reqwest::Url;
 use serde_json::{json, Value};
@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct Pending {
+    client_id: String,
     redirect: String,
     state: String,
     challenge: String,
@@ -122,6 +123,11 @@ pub(crate) fn client(config: &ClientConfig) -> Result<String, Error> {
     }
     Ok(secret)
 }
+pub(crate) fn validate_audience(raw: &str) -> Result<(), Error> {
+    secure(raw)?;
+    Ok(())
+}
+
 pub(crate) fn validate_upstream(config: &super::Config) -> Result<(), Error> {
     let issuer = secure(&config.issuer)?;
     if issuer.path() != "/" || issuer.query().is_some() {
@@ -209,29 +215,32 @@ impl Server {
     pub(crate) fn metadata(&self) -> Value {
         json!({"issuer":self.config.issuer,"authorization_endpoint":format!("{}/oauth/authorize",self.config.issuer.trim_end_matches('/')),"token_endpoint":format!("{}/oauth/token",self.config.issuer.trim_end_matches('/')),"revocation_endpoint":format!("{}/oauth/revoke",self.config.issuer.trim_end_matches('/')),"response_types_supported":["code"],"grant_types_supported":["authorization_code","refresh_token"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["client_secret_basic"],"revocation_endpoint_auth_methods_supported":["client_secret_basic"],"scopes_supported":self.scopes})
     }
-    fn authenticated(&self, authorization: Option<&str>) -> bool {
-        let Some((scheme, encoded)) = authorization.and_then(|s| s.split_once(' ')) else {
-            return false;
-        };
+    fn authenticate_client(&self, authorization: Option<&str>) -> Option<&RegisteredClient> {
+        let (scheme, encoded) = authorization.and_then(|s| s.split_once(' '))?;
         if !scheme.eq_ignore_ascii_case("Basic") || encoded.len() > 8192 {
-            return false;
+            return None;
         }
         let Ok(actual) = base64::engine::general_purpose::STANDARD.decode(encoded) else {
-            return false;
+            return None;
         };
-        let mut encoded_id = Url::parse("https://form.invalid").unwrap();
-        encoded_id
-            .query_pairs_mut()
-            .append_pair("", &self.config.client.id);
-        let id = &encoded_id.query().unwrap()[1..];
-        let expected = format!("{id}:{}", self.client_secret);
-        let expected = Sha256::digest(expected.as_bytes());
         let actual = Sha256::digest(&actual);
-        expected
-            .iter()
-            .zip(actual.iter())
-            .fold(0u8, |difference, (a, b)| difference | (a ^ b))
-            == 0
+        let mut matched = None;
+        for client in &self.clients {
+            let mut encoded_id = Url::parse("https://form.invalid").unwrap();
+            encoded_id.query_pairs_mut().append_pair("", &client.id);
+            let id = &encoded_id.query().unwrap()[1..];
+            let expected = format!("{id}:{}", client.secret);
+            let expected = Sha256::digest(expected.as_bytes());
+            if expected
+                .iter()
+                .zip(actual.iter())
+                .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+                == 0
+            {
+                matched = Some(client);
+            }
+        }
+        matched
     }
     fn authorize(&self, raw: &str) -> Result<Reply, Error> {
         let fields = form(raw)?;
@@ -258,18 +267,19 @@ impl Server {
             }
             state.tokens -= 1.0;
         }
-        let client = field(&fields, "client_id")?;
+        let client_id = field(&fields, "client_id")?;
         let uri = field(&fields, "redirect_uri")?;
-        if client != self.config.client.id
-            || !self.config.client.redirect_uris.iter().any(|u| u == uri)
-        {
+        let Some(client) = self.client_by_id(client_id) else {
+            return Ok(Reply::json(400, json!({"error":"invalid_request"})));
+        };
+        if !client.redirect_uris.iter().any(|u| u == uri) {
             return Ok(Reply::json(400, json!({"error":"invalid_request"})));
         }
         let state = fields.get("state").map(String::as_str).unwrap_or("");
         let checked = (|| {
             if state.len() > 512
                 || field(&fields, "response_type")? != "code"
-                || field(&fields, "resource")? != self.binding.resource
+                || field(&fields, "resource")? != client.audience
                 || field(&fields, "code_challenge_method")? != "S256"
             {
                 return Err(Error::InvalidGrant);
@@ -285,14 +295,14 @@ impl Server {
             let scope = fields
                 .get("scope")
                 .cloned()
-                .unwrap_or_else(|| self.scopes.join(" "));
+                .unwrap_or_else(|| client.scopes.join(" "));
             if scope
                 .split_ascii_whitespace()
-                .any(|s| !self.scopes.iter().any(|r| r == s))
+                .any(|s| !client.scopes.iter().any(|r| r == s))
             {
                 return Err(Error::InvalidGrant);
             }
-            let authority = self.local_authority()?;
+            let authority = self.local_authority_for(&client.id)?;
             let kstate = random("")?;
             let verifier = random("")?;
             let digest = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -325,11 +335,12 @@ impl Server {
             runtime.pending.insert(
                 hash(&kstate),
                 Pending {
+                    client_id: client.id.clone(),
                     redirect: uri.into(),
                     state: state.into(),
                     challenge: challenge.into(),
                     scope,
-                    resource: self.binding.resource.clone(),
+                    resource: client.audience.clone(),
                     grant: authority,
                     verifier,
                     expires: wall + 600,
@@ -420,14 +431,19 @@ impl Server {
                 Outcome::Negative => return Err(Error::Denied),
                 _ => return Err(Error::Unavailable),
             }
-            if pending.resource != self.binding.resource {
+            let client = self
+                .client_by_id(&pending.client_id)
+                .ok_or(Error::InvalidGrant)?;
+            if pending.resource != client.audience {
                 return Err(Error::InvalidGrant);
             }
-            self.issue_code(
+            self.issue_code_for_client(
+                &pending.client_id,
                 &pending.grant,
                 &pending.redirect,
                 &pending.challenge,
                 &pending.scope,
+                &pending.resource,
                 start,
             )
         }
@@ -460,27 +476,29 @@ impl Server {
             ("/oauth/authorize", "GET") => self.authorize(query),
             ("/oauth/callback", "GET") => self.callback(query).await,
             ("/oauth/token" | "/oauth/revoke", "POST") => {
-                if !self.authenticated(authorization) {
+                let Some(client) = self.authenticate_client(authorization) else {
                     tracing::info!(target: "gateway_oauth_authentication", class = "invalid_client", "OAuth authentication refused");
                     return Reply {
                         basic: true,
                         ..Reply::json(401, json!({"error":"invalid_client"}))
                     };
-                }
+                };
                 match form(body) {
                     Err(error) => Err(error),
                     Ok(fields) => {
                         if route == "/oauth/revoke" {
                             match fields.get("token") {
-                                Some(token) => {
-                                    self.revoke(token).map(|_| Reply::json(200, json!({})))
-                                }
+                                Some(token) => self
+                                    .revoke_for_client(token, &client.id)
+                                    .map(|_| Reply::json(200, json!({}))),
                                 None => Err(Error::InvalidGrant),
                             }
                         } else {
                             let pair = match fields.get("grant_type").map(String::as_str) {
                                 Some("authorization_code") => (|| {
-                                    self.exchange(
+                                    self.exchange_for_client(
+                                        &client.id,
+                                        &client.audience,
                                         field(&fields, "code")?,
                                         field(&fields, "redirect_uri")?,
                                         field(&fields, "code_verifier")?,
@@ -488,7 +506,7 @@ impl Server {
                                     )
                                 })(),
                                 Some("refresh_token") => match fields.get("refresh_token") {
-                                    Some(token) => self.refresh(token).await,
+                                    Some(token) => self.refresh_for_client(token, &client.id).await,
                                     None => Err(Error::InvalidGrant),
                                 },
                                 _ => {

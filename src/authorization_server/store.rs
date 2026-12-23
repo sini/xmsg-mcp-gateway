@@ -137,27 +137,40 @@ impl Server {
     pub(crate) fn store(&self) -> Result<Store, Error> {
         Store::open(&self.file).map_err(|_| Error::Unavailable)
     }
-    fn authority(&self, db: &Connection, grant: &str) -> Result<Authorization, Error> {
-        db.query_row("SELECT id,revision FROM grants WHERE id=?1 AND service=?2 AND issuer=?3 AND resource=?4 AND subject=?5 AND hosted_client=?6 AND enabled=1",params![grant,self.binding.service,self.binding.issuer,self.binding.resource,self.binding.subject,self.binding.hosted_client],|r|Ok(Authorization{grant_id:r.get(0)?,revision:r.get(1)?})).optional()?.ok_or(Error::Denied)
+    fn authority_for(
+        &self,
+        db: &Connection,
+        grant: &str,
+        client_id: &str,
+    ) -> Result<Authorization, Error> {
+        db.query_row("SELECT id,revision FROM grants WHERE id=?1 AND service=?2 AND issuer=?3 AND resource=?4 AND subject=?5 AND hosted_client=?6 AND enabled=1",params![grant,self.binding.service,self.binding.issuer,self.binding.resource,self.binding.subject,client_id],|r|Ok(Authorization{grant_id:r.get(0)?,revision:r.get(1)?})).optional()?.ok_or(Error::Denied)
     }
-    pub(crate) fn local_authority(&self) -> Result<Authorization, Error> {
+    fn authority(&self, db: &Connection, grant: &str) -> Result<Authorization, Error> {
+        self.authority_for(db, grant, &self.binding.hosted_client)
+    }
+    pub(crate) fn local_authority_for(&self, client_id: &str) -> Result<Authorization, Error> {
         let store = self.store()?;
-        store.connection.query_row("SELECT id,revision FROM grants WHERE service=?1 AND issuer=?2 AND resource=?3 AND subject=?4 AND hosted_client=?5 AND enabled=1",params![self.binding.service,self.binding.issuer,self.binding.resource,self.binding.subject,self.binding.hosted_client],|r|Ok(Authorization{grant_id:r.get(0)?,revision:r.get(1)?})).optional()?.ok_or(Error::Denied)
+        store.connection.query_row("SELECT id,revision FROM grants WHERE service=?1 AND issuer=?2 AND resource=?3 AND subject=?4 AND hosted_client=?5 AND enabled=1",params![self.binding.service,self.binding.issuer,self.binding.resource,self.binding.subject,client_id],|r|Ok(Authorization{grant_id:r.get(0)?,revision:r.get(1)?})).optional()?.ok_or(Error::Denied)
+    }
+    #[cfg(test)]
+    pub(crate) fn local_authority(&self) -> Result<Authorization, Error> {
+        self.local_authority_for(&self.binding.hosted_client)
     }
     fn live_family(&self, db: &Connection, id: &str, now: i64) -> Result<Family, Error> {
         let f = family(db, id)?;
         if f.revoked.is_some() && f.reason.as_deref() == Some("grant_disabled") {
-            self.authority(db, &f.grant)?;
+            self.authority_for(db, &f.grant, &f.client)?;
             return Err(Error::InvalidGrant);
         }
-
+        let Some(client) = self.client_by_id(&f.client) else {
+            return Err(Error::InvalidGrant);
+        };
         if f.revoked.is_some()
             || now >= f.absolute
             || now >= f.refreshed.saturating_add(self.config.refresh_idle_secs)
-            || f.client != self.binding.hosted_client
             || f.subject != self.binding.subject
-            || f.resource != self.binding.resource
-            || !scopes_cover(&f.scope, &self.scopes)
+            || f.resource != client.audience
+            || !scopes_cover(&f.scope, &client.scopes)
         {
             return Err(Error::InvalidGrant);
         }
@@ -211,7 +224,7 @@ impl Server {
             if !matches!(superseded, Some(None)) {
                 return Err(Error::InvalidGrant);
             }
-            let authority = self.authority(&tx, &f.grant)?;
+            let authority = self.authority_for(&tx, &f.grant, &f.client)?;
             let policy = store
                 .outbound_policy(&f.grant)
                 .map_err(|_| Error::Unavailable)?;
@@ -402,12 +415,35 @@ impl Server {
             scope: f.scope.clone(),
         })
     }
-    pub(crate) fn issue_code(
+    fn access_for_existing_refresh(
         &self,
+        db: &Connection,
+        f: &Family,
+        refresh_token: &str,
+        refresh_hash: &str,
+        now: i64,
+    ) -> Result<Pair, Error> {
+        let (expires, grace) = self.expiry(f, now)?;
+        let access = random("xgw_at_")?;
+        db.execute("INSERT INTO oauth_access_tokens(hash,family_id,refresh_hash,issued_at,expires_at) VALUES(?1,?2,?3,?4,?5)",params![hash(&access),f.id,refresh_hash,now,expires])?;
+        db.execute("UPDATE oauth_families SET access_expires_at=?2,last_mint_graced=?3,last_refresh_at=?4 WHERE id=?1",params![f.id,expires,grace,now])?;
+        Ok(Pair {
+            access_token: access,
+            refresh_token: refresh_token.to_owned(),
+            expires_in: expires - now,
+            token_type: "Bearer",
+            scope: f.scope.clone(),
+        })
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn issue_code_for_client(
+        &self,
+        client_id: &str,
         authority: &Authorization,
         redirect: &str,
         challenge: &str,
         scope: &str,
+        resource: &str,
         live: i64,
     ) -> Result<String, Error> {
         let mut store = self.store()?;
@@ -416,16 +452,54 @@ impl Server {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (_, now) = mint_snapshot!(self, store, tx);
-        if self.authority(&tx, &authority.grant_id)? != *authority {
+        if self.authority_for(&tx, &authority.grant_id, client_id)? != *authority {
             return Err(Error::Denied);
         }
         let code = random("xgw_ac_")?;
-        tx.execute("INSERT INTO oauth_codes(code_hash,client_id,redirect_uri,code_challenge,scope,resource,grant_id,grant_revision,liveness_ok_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![hash(&code),self.config.client.id,redirect,challenge,scope,self.binding.resource,authority.grant_id,authority.revision,live,now+60])?;
+        tx.execute("INSERT INTO oauth_codes(code_hash,client_id,redirect_uri,code_challenge,scope,resource,grant_id,grant_revision,liveness_ok_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",params![hash(&code),client_id,redirect,challenge,scope,resource,authority.grant_id,authority.revision,live,now+60])?;
         tx.commit()?;
         Ok(code)
     }
+    #[cfg(test)]
+    pub(crate) fn issue_code(
+        &self,
+        authority: &Authorization,
+        redirect: &str,
+        challenge: &str,
+        scope: &str,
+        live: i64,
+    ) -> Result<String, Error> {
+        self.issue_code_for_client(
+            &self.binding.hosted_client,
+            authority,
+            redirect,
+            challenge,
+            scope,
+            &self.binding.resource,
+            live,
+        )
+    }
+    #[cfg(test)]
     pub(crate) fn exchange(
         &self,
+        code: &str,
+        redirect: &str,
+        verifier: &str,
+        resource: Option<&str>,
+    ) -> Result<Pair, Error> {
+        self.exchange_for_client(
+            &self.binding.hosted_client,
+            &self.binding.resource,
+            code,
+            redirect,
+            verifier,
+            resource,
+        )
+    }
+    pub(crate) fn exchange_for_client(
+        &self,
+        client_id: &str,
+        client_audience: &str,
         code: &str,
         redirect: &str,
         verifier: &str,
@@ -447,7 +521,7 @@ impl Server {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (_, now) = mint_snapshot!(self, store, tx);
-        let row:Option<CodeRow>=tx.query_row("SELECT redirect_uri,code_challenge,scope,grant_id,grant_revision,liveness_ok_at,expires_at,used_at,family_id FROM oauth_codes WHERE code_hash=?1 AND client_id=?2",params![hash(code),self.config.client.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional()?;
+        let row:Option<CodeRow>=tx.query_row("SELECT redirect_uri,code_challenge,scope,grant_id,grant_revision,liveness_ok_at,expires_at,used_at,family_id FROM oauth_codes WHERE code_hash=?1 AND client_id=?2",params![hash(code),client_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?))).optional()?;
         let (bound_redirect, challenge, scope, grant, revision, live, expires, used, old_family) =
             row.ok_or(Error::InvalidGrant)?;
         if used.is_some() {
@@ -462,14 +536,14 @@ impl Server {
         if expires <= now
             || bound_redirect != redirect
             || challenge != expected
-            || resource.is_some_and(|r| r != self.binding.resource)
-            || self.authority(&tx, &grant)?.revision != revision
+            || resource.is_some_and(|r| r != client_audience)
+            || self.authority_for(&tx, &grant, client_id)?.revision != revision
         {
             return Err(Error::InvalidGrant);
         }
         if tx.execute("UPDATE oauth_codes SET used_at=?2 WHERE code_hash=?1 AND used_at IS NULL AND expires_at>?2",params![hash(code),now])?!=1{return Err(Error::InvalidGrant)}
         let id = random("family_")?;
-        tx.execute("INSERT INTO oauth_families(id,grant_id,client_id,subject,scope,resource,created_at,absolute_expires_at,last_refresh_at,liveness_ok_at,access_expires_at,last_mint_graced) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?7,?9,0,0)",params![id,grant,self.binding.hosted_client,self.binding.subject,scope,self.binding.resource,now,now+self.config.refresh_absolute_secs,live])?;
+        tx.execute("INSERT INTO oauth_families(id,grant_id,client_id,subject,scope,resource,created_at,absolute_expires_at,last_refresh_at,liveness_ok_at,access_expires_at,last_mint_graced) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?7,?9,0,0)",params![id,grant,client_id,self.binding.subject,scope,client_audience,now,now+self.config.refresh_absolute_secs,live])?;
         tx.execute(
             "UPDATE oauth_codes SET family_id=?2 WHERE code_hash=?1",
             params![hash(code), id],
@@ -481,7 +555,16 @@ impl Server {
         tx.commit()?;
         Ok(pair)
     }
+    #[cfg(test)]
     pub(crate) async fn refresh(&self, token: &str) -> Result<Pair, Error> {
+        self.refresh_for_client(token, &self.binding.hosted_client)
+            .await
+    }
+    pub(crate) async fn refresh_for_client(
+        &self,
+        token: &str,
+        client_id: &str,
+    ) -> Result<Pair, Error> {
         if !token_shape(token, "xgw_rt_") {
             return Err(Error::InvalidGrant);
         }
@@ -498,6 +581,9 @@ impl Server {
             .ok_or(Error::InvalidGrant)?;
         let (_, now) = self.clock.mint(&store.connection)?;
         let f = family(&store.connection, &id)?;
+        if f.client != client_id {
+            return Err(Error::InvalidGrant);
+        }
         if f.revoked.is_some() {
             return Err(Error::InvalidGrant);
         }
@@ -506,7 +592,7 @@ impl Server {
             return Err(Error::InvalidGrant);
         }
         let f = self.live_family(&store.connection, &id, now)?;
-        self.authority(&store.connection, &f.grant)?;
+        self.authority_for(&store.connection, &f.grant, &f.client)?;
         self.rotation_limit(&store.connection, &id, now)?;
         drop(store);
         self.check_liveness(&id, false).await?;
@@ -517,7 +603,7 @@ impl Server {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (_, now) = mint_snapshot!(self, store, tx);
         let f = self.live_family(&tx, &id, now)?;
-        self.authority(&tx, &f.grant)?;
+        self.authority_for(&tx, &f.grant, &f.client)?;
         self.rotation_limit(&tx, &id, now)?;
         let row:Option<RefreshRow>=tx.query_row("SELECT rotated_at,superseded_at,successor_hash,successor_used_at,retried_at FROM oauth_refresh_tokens WHERE hash=?1 AND family_id=?2",params![digest,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).optional()?;
         let (rotated, superseded, successor, used, retried) = row.ok_or(Error::InvalidGrant)?;
@@ -530,32 +616,52 @@ impl Server {
             tracing::info!(target:"gateway_oauth_refresh",class="reuse");
             return Err(Error::InvalidGrant);
         }
-        if rotated.is_some() {
-            let successor = successor.ok_or(Error::InvalidGrant)?;
-            if tx.execute("UPDATE oauth_refresh_tokens SET superseded_at=?2 WHERE hash=?1 AND rotated_at IS NULL AND superseded_at IS NULL",params![successor,now])?!=1 {
-                tx.execute("UPDATE oauth_families SET revoked_at=?2,revoked_reason='refresh_reuse' WHERE id=?1 AND revoked_at IS NULL",params![id,now])?;tx.commit()?;tracing::info!(target:"gateway_oauth_refresh",class="reuse","refresh completed");return Err(Error::InvalidGrant)
-            }
+        let policy = self
+            .client_by_id(client_id)
+            .ok_or(Error::InvalidGrant)?
+            .refresh_policy;
+        let pair = if policy == super::RefreshPolicy::NonRotating && rotated.is_none() {
+            let pair = self.access_for_existing_refresh(&tx, &f, token, &digest, now)?;
             tx.execute(
-                "UPDATE oauth_access_tokens SET revoked_at=?2 WHERE refresh_hash=?1",
-                params![successor, now],
+                "INSERT INTO oauth_rotation_log VALUES(?1,?2)",
+                params![id, now],
             )?;
+            pair
         } else {
+            if rotated.is_some() {
+                let successor = successor.ok_or(Error::InvalidGrant)?;
+                if tx.execute("UPDATE oauth_refresh_tokens SET superseded_at=?2 WHERE hash=?1 AND rotated_at IS NULL AND superseded_at IS NULL",params![successor,now])?!=1 {
+                    tx.execute("UPDATE oauth_families SET revoked_at=?2,revoked_reason='refresh_reuse' WHERE id=?1 AND revoked_at IS NULL",params![id,now])?;tx.commit()?;tracing::info!(target:"gateway_oauth_refresh",class="reuse","refresh completed");return Err(Error::InvalidGrant)
+                }
+                tx.execute(
+                    "UPDATE oauth_access_tokens SET revoked_at=?2 WHERE refresh_hash=?1",
+                    params![successor, now],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE oauth_refresh_tokens SET rotated_at=?2 WHERE hash=?1",
+                    params![digest, now],
+                )?;
+                tx.execute("UPDATE oauth_refresh_tokens SET successor_used_at=COALESCE(successor_used_at,?2) WHERE successor_hash=?1",params![digest,now])?;
+            }
+            let pair = self.pair(&tx, &f, now)?;
+            tx.execute("UPDATE oauth_refresh_tokens SET successor_hash=?2,retried_at=CASE WHEN ?3 THEN ?4 ELSE retried_at END WHERE hash=?1",params![digest,hash(&pair.refresh_token),rotated.is_some(),now])?;
             tx.execute(
-                "UPDATE oauth_refresh_tokens SET rotated_at=?2 WHERE hash=?1",
-                params![digest, now],
+                "INSERT INTO oauth_rotation_log VALUES(?1,?2)",
+                params![id, now],
             )?;
-            tx.execute("UPDATE oauth_refresh_tokens SET successor_used_at=COALESCE(successor_used_at,?2) WHERE successor_hash=?1",params![digest,now])?;
-        }
-        let pair = self.pair(&tx, &f, now)?;
-        tx.execute("UPDATE oauth_refresh_tokens SET successor_hash=?2,retried_at=CASE WHEN ?3 THEN ?4 ELSE retried_at END WHERE hash=?1",params![digest,hash(&pair.refresh_token),rotated.is_some(),now])?;
-        tx.execute(
-            "INSERT INTO oauth_rotation_log VALUES(?1,?2)",
-            params![id, now],
-        )?;
+            pair
+        };
         tx.execute("DELETE FROM oauth_refresh_tokens WHERE hash IN (SELECT hash FROM oauth_refresh_tokens WHERE family_id=?1 AND (rotated_at IS NOT NULL OR superseded_at IS NOT NULL) ORDER BY issued_at DESC,rowid DESC LIMIT -1 OFFSET ?2)",params![id,self.config.max_refresh_rows as i64])?;
         self.prune(&tx, now)?;
         tx.commit()?;
-        let class = if rotated.is_some() { "retry" } else { "rotate" };
+        let class = if policy == super::RefreshPolicy::NonRotating {
+            "non_rotating"
+        } else if rotated.is_some() {
+            "retry"
+        } else {
+            "rotate"
+        };
         tracing::info!(target:"gateway_oauth_refresh",class=class,"refresh completed");
         Ok(pair)
     }
@@ -579,7 +685,7 @@ impl Server {
         db.execute("DELETE FROM oauth_rotation_log WHERE at<=?1-3600", [now])?;
         Ok(())
     }
-    pub(crate) fn revoke(&self, token: &str) -> Result<(), Error> {
+    pub(crate) fn revoke_for_client(&self, token: &str, client_id: &str) -> Result<(), Error> {
         let store = self.store()?;
         let (_, now) = self.clock.observe(&store.connection, true)?;
         let table = if token_shape(token, "xgw_at_") {
@@ -589,8 +695,12 @@ impl Server {
         } else {
             return Ok(());
         };
-        store.connection.execute(&format!("UPDATE oauth_families SET revoked_at=COALESCE(revoked_at,?2),revoked_reason=COALESCE(revoked_reason,'revocation_endpoint') WHERE id IN(SELECT family_id FROM {table} WHERE hash=?1)"),params![hash(token),now])?;
+        store.connection.execute(&format!("UPDATE oauth_families SET revoked_at=COALESCE(revoked_at,?2),revoked_reason=COALESCE(revoked_reason,'revocation_endpoint') WHERE client_id=?3 AND id IN(SELECT family_id FROM {table} WHERE hash=?1)"),params![hash(token),now,client_id])?;
         Ok(())
+    }
+    #[cfg(test)]
+    pub(crate) fn revoke(&self, token: &str) -> Result<(), Error> {
+        self.revoke_for_client(token, &self.binding.hosted_client)
     }
 }
 

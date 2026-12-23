@@ -5717,7 +5717,7 @@ async fn registered_redirects_reject_decoded_oauth_query_collisions_and_preserve
     let registered = "https://chat.example/callback?tenant=one%2Ftwo&lang=en";
     let mut config: Config =
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
-    config.client.redirect_uris = vec![registered.into()];
+    config.client.as_mut().unwrap().redirect_uris = vec![registered.into()];
     setup.server = Server::from_config(
         config,
         setup.server.file.clone(),
@@ -6127,4 +6127,422 @@ fn cutover_reads_destination_binding_after_acquiring_lease() {
     db.execute("UPDATE grants SET subject='owner' WHERE id='next'", [])
         .unwrap();
     assert_eq!(run(&mut store).unwrap(), Cutover::Complete);
+}
+
+#[tokio::test]
+async fn multi_client_tokens_are_isolated_with_distinct_scopes_and_refresh_policy() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut setup = Setup::new();
+    let gemini_secret_str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let gemini_secret_file = setup._files.path().join("gemini-client");
+    std::fs::write(&gemini_secret_file, gemini_secret_str.as_bytes()).unwrap();
+    std::fs::set_permissions(&gemini_secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut store = setup.server.store().unwrap();
+    let mut gemini_binding = setup.server.binding.clone();
+    gemini_binding.hosted_client = "gemini".into();
+    store.enroll("gemini-grant", &gemini_binding).unwrap();
+    store.set_enabled("gemini-grant", 1, true).unwrap();
+
+    let mut config: Config =
+        serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
+    config.clients.push(ClientConfig {
+        id: "gemini".into(),
+        secret_file: gemini_secret_file,
+        redirect_uris: vec!["https://gemini.example/oauth/callback".into()],
+        scopes: vec!["identity:read".into()],
+        audience: Some("https://gateway.example/mcp".into()),
+        refresh_policy: RefreshPolicy::NonRotating,
+    });
+    setup.server = Server::from_config(
+        config,
+        setup.server.file.clone(),
+        setup.server.binding.clone(),
+        setup.server.scopes.clone(),
+        setup.clock.clone(),
+    )
+    .unwrap();
+
+    let verifier = "v".repeat(43);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+
+    // Requesting dot's scope on gemini is refused.
+    let bad_scope = format!(
+        "client_id=gemini&redirect_uri=https%3A%2F%2Fgemini.example%2Foauth%2Fcallback&response_type=code&resource=https%3A%2F%2Fgateway.example%2Fmcp&scope=identity%3Aread%20events%3Asubscribe&code_challenge={challenge}&code_challenge_method=S256&state=s0"
+    );
+    let rejected = setup
+        .server
+        .handle("/oauth/authorize", "GET", &bad_scope, None, "")
+        .await;
+    assert_eq!(rejected.status, 302);
+    let rej_loc = rejected.location.as_deref().unwrap();
+    assert!(
+        rej_loc.starts_with("https://gemini.example/oauth/callback?")
+            && rej_loc.contains("error=invalid_request"),
+        "unexpected scope rejection redirect: {rej_loc}"
+    );
+
+    // Helper to run authorize -> callback -> token for a client.
+    let issue_for = |client_id: &str, secret: &str, redirect: &str, scope: Option<&str>| {
+        let server = setup.server.clone();
+        let challenge = challenge.clone();
+        let verifier = verifier.clone();
+        let client_id = client_id.to_owned();
+        let secret = secret.to_owned();
+        let redirect = redirect.to_owned();
+        let scope = scope.map(str::to_owned);
+        async move {
+            let mut form_url = reqwest::Url::parse("https://form.invalid").unwrap();
+            {
+                let mut qp = form_url.query_pairs_mut();
+                qp.append_pair("client_id", &client_id)
+                    .append_pair("redirect_uri", &redirect)
+                    .append_pair("response_type", "code")
+                    .append_pair("resource", "https://gateway.example/mcp")
+                    .append_pair("code_challenge", &challenge)
+                    .append_pair("code_challenge_method", "S256")
+                    .append_pair("state", &format!("st-{client_id}"));
+                if let Some(s) = &scope {
+                    qp.append_pair("scope", s);
+                }
+            }
+            let query = form_url.query().unwrap().to_owned();
+            let authz = server
+                .handle("/oauth/authorize", "GET", &query, None, "")
+                .await;
+            assert_eq!(authz.status, 302, "authorize failed for {client_id}");
+            let state = reqwest::Url::parse(authz.location.as_ref().unwrap())
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            let cb = server
+                .handle(
+                    "/oauth/callback",
+                    "GET",
+                    &format!("state={state}&code=upstream"),
+                    None,
+                    "",
+                )
+                .await;
+            assert_eq!(cb.status, 302);
+            let code = reqwest::Url::parse(cb.location.as_ref().unwrap())
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "code")
+                .unwrap()
+                .1
+                .into_owned();
+            let basic = format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("{client_id}:{secret}"))
+            );
+            let mut body_url = reqwest::Url::parse("https://form.invalid").unwrap();
+            body_url
+                .query_pairs_mut()
+                .append_pair("grant_type", "authorization_code")
+                .append_pair("code", &code)
+                .append_pair("redirect_uri", &redirect)
+                .append_pair("code_verifier", &verifier);
+            let body = body_url.query().unwrap().to_owned();
+            let tok = server
+                .handle("/oauth/token", "POST", "", Some(&basic), &body)
+                .await;
+            assert_eq!(tok.status, 200, "token failed for {client_id}");
+            (tok.body, basic)
+        }
+    };
+
+    let (dot_tok, dot_basic) = issue_for(
+        "dot",
+        &setup.server.client_secret,
+        "https://chat.example/callback",
+        None,
+    )
+    .await;
+    let (gem_tok, gem_basic) = issue_for(
+        "gemini",
+        gemini_secret_str,
+        "https://gemini.example/oauth/callback",
+        Some("identity:read"),
+    )
+    .await;
+
+    assert_eq!(dot_tok["scope"], "identity:read events:subscribe");
+    assert_eq!(gem_tok["scope"], "identity:read");
+
+    let dot_auth = setup
+        .server
+        .admit(dot_tok["access_token"].as_str().unwrap())
+        .unwrap();
+    let gem_auth = setup
+        .server
+        .admit(gem_tok["access_token"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(dot_auth.authority.grant_id, "local");
+    assert_eq!(gem_auth.authority.grant_id, "gemini-grant");
+
+    // dot uses Rotate (default): refresh_token rotates.
+    let dot_rt1 = dot_tok["refresh_token"].as_str().unwrap();
+    let dot_ref = setup
+        .server
+        .handle(
+            "/oauth/token",
+            "POST",
+            "",
+            Some(&dot_basic),
+            &format!("grant_type=refresh_token&refresh_token={dot_rt1}"),
+        )
+        .await;
+    assert_eq!(dot_ref.status, 200);
+    let dot_rt2 = dot_ref.body["refresh_token"].as_str().unwrap();
+    assert_ne!(dot_rt2, dot_rt1);
+
+    // gemini uses NonRotating: refresh_token stays identical across refreshes.
+    let gem_rt1 = gem_tok["refresh_token"].as_str().unwrap();
+    let gem_ref1 = setup
+        .server
+        .handle(
+            "/oauth/token",
+            "POST",
+            "",
+            Some(&gem_basic),
+            &format!("grant_type=refresh_token&refresh_token={gem_rt1}"),
+        )
+        .await;
+    assert_eq!(gem_ref1.status, 200);
+    assert_eq!(gem_ref1.body["refresh_token"].as_str().unwrap(), gem_rt1);
+    assert_ne!(
+        gem_ref1.body["access_token"].as_str().unwrap(),
+        gem_tok["access_token"].as_str().unwrap()
+    );
+    let gem_ref2 = setup
+        .server
+        .handle(
+            "/oauth/token",
+            "POST",
+            "",
+            Some(&gem_basic),
+            &format!("grant_type=refresh_token&refresh_token={gem_rt1}"),
+        )
+        .await;
+    assert_eq!(gem_ref2.status, 200);
+    assert_eq!(gem_ref2.body["refresh_token"].as_str().unwrap(), gem_rt1);
+}
+
+#[tokio::test]
+async fn multi_client_cross_client_code_refresh_revoke_and_redirect_isolation() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut setup = Setup::new();
+    let gemini_secret_str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let gemini_secret_file = setup._files.path().join("gemini-client");
+    std::fs::write(&gemini_secret_file, gemini_secret_str.as_bytes()).unwrap();
+    std::fs::set_permissions(&gemini_secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut store = setup.server.store().unwrap();
+    let mut gemini_binding = setup.server.binding.clone();
+    gemini_binding.hosted_client = "gemini".into();
+    store.enroll("gemini-grant", &gemini_binding).unwrap();
+    store.set_enabled("gemini-grant", 1, true).unwrap();
+
+    let mut config: Config =
+        serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
+    config.clients.push(ClientConfig {
+        id: "gemini".into(),
+        secret_file: gemini_secret_file,
+        redirect_uris: vec!["https://gemini.example/oauth/callback".into()],
+        scopes: vec!["identity:read".into()],
+        audience: None,
+        refresh_policy: RefreshPolicy::Rotate,
+    });
+    setup.server = Server::from_config(
+        config,
+        setup.server.file.clone(),
+        setup.server.binding.clone(),
+        setup.server.scopes.clone(),
+        setup.clock.clone(),
+    )
+    .unwrap();
+
+    let verifier = "v".repeat(43);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier.as_bytes()));
+
+    // Cross-client redirect URI is refused.
+    let cross_redirect = format!(
+        "client_id=dot&redirect_uri=https%3A%2F%2Fgemini.example%2Foauth%2Fcallback&response_type=code&resource=https%3A%2F%2Fgateway.example%2Fmcp&code_challenge={challenge}&code_challenge_method=S256&state=s1"
+    );
+    let bad_redir = setup
+        .server
+        .handle("/oauth/authorize", "GET", &cross_redirect, None, "")
+        .await;
+    assert_eq!(bad_redir.status, 400);
+
+    // DCR endpoint stays absent from metadata.
+    let metadata = setup.server.metadata();
+    assert!(metadata.get("registration_endpoint").is_none());
+
+    // Issue code for dot.
+    let dot_auth = setup.server.local_authority().unwrap();
+    let dot_code = setup
+        .server
+        .issue_code(
+            &dot_auth,
+            "https://chat.example/callback",
+            &challenge,
+            "identity:read events:subscribe",
+            setup.clock.wall(),
+        )
+        .unwrap();
+
+    // gemini cannot redeem dot's code.
+    let gem_basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("gemini:{gemini_secret_str}"))
+    );
+    let stolen_exchange = setup
+        .server
+        .handle(
+            "/oauth/token",
+            "POST",
+            "",
+            Some(&gem_basic),
+            &format!(
+                "grant_type=authorization_code&code={dot_code}&redirect_uri=https%3A%2F%2Fchat.example%2Fcallback&code_verifier={verifier}"
+            ),
+        )
+        .await;
+    assert_eq!(stolen_exchange.status, 400);
+    assert_eq!(stolen_exchange.body["error"], "invalid_grant");
+
+    // dot can still redeem its own code (cross-client failure did not consume it).
+    let dot_basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD
+            .encode(format!("dot:{}", setup.server.client_secret))
+    );
+    let dot_tok = setup
+        .server
+        .handle(
+            "/oauth/token",
+            "POST",
+            "",
+            Some(&dot_basic),
+            &format!(
+                "grant_type=authorization_code&code={dot_code}&redirect_uri=https%3A%2F%2Fchat.example%2Fcallback&code_verifier={verifier}"
+            ),
+        )
+        .await;
+    assert_eq!(dot_tok.status, 200);
+    let dot_rt = dot_tok.body["refresh_token"].as_str().unwrap();
+
+    // gemini cannot refresh dot's refresh token.
+    let stolen_refresh = setup
+        .server
+        .handle(
+            "/oauth/token",
+            "POST",
+            "",
+            Some(&gem_basic),
+            &format!("grant_type=refresh_token&refresh_token={dot_rt}"),
+        )
+        .await;
+    assert_eq!(stolen_refresh.status, 400);
+    assert_eq!(stolen_refresh.body["error"], "invalid_grant");
+
+    // gemini revoking dot's refresh token does not revoke dot's family.
+    let cross_revoke = setup
+        .server
+        .handle(
+            "/oauth/revoke",
+            "POST",
+            "",
+            Some(&gem_basic),
+            &format!("token={dot_rt}"),
+        )
+        .await;
+    assert_eq!(cross_revoke.status, 200);
+
+    let dot_refresh = setup
+        .server
+        .handle(
+            "/oauth/token",
+            "POST",
+            "",
+            Some(&dot_basic),
+            &format!("grant_type=refresh_token&refresh_token={dot_rt}"),
+        )
+        .await;
+    assert_eq!(dot_refresh.status, 200);
+}
+
+#[tokio::test]
+async fn single_client_config_restart_and_rollback_compatibility() {
+    use std::os::unix::fs::PermissionsExt;
+    let setup = Setup::new();
+    let legacy_config: Config =
+        serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
+    assert!(legacy_config.client.is_some());
+    assert!(legacy_config.clients.is_empty());
+
+    let dot_pair = setup.pair();
+    assert!(setup.server.admit(&dot_pair.access_token).is_ok());
+
+    // Rollout: add a second static client in `clients` while keeping `client`.
+    let gemini_secret_file = setup._files.path().join("gemini-rollout");
+    std::fs::write(
+        &gemini_secret_file,
+        b"ccccccccccccccccccccccccccccccccccccccccccc",
+    )
+    .unwrap();
+    std::fs::set_permissions(&gemini_secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut store = setup.server.store().unwrap();
+    let mut gemini_binding = setup.server.binding.clone();
+    gemini_binding.hosted_client = "gemini".into();
+    store.enroll("gemini-grant", &gemini_binding).unwrap();
+    store.set_enabled("gemini-grant", 1, true).unwrap();
+
+    let mut rollout_config: Config =
+        serde_json::from_value(serde_json::to_value(&legacy_config).unwrap()).unwrap();
+    rollout_config.clients.push(ClientConfig {
+        id: "gemini".into(),
+        secret_file: gemini_secret_file,
+        redirect_uris: vec!["https://gemini.example/callback".into()],
+        scopes: vec!["identity:read".into()],
+        audience: None,
+        refresh_policy: RefreshPolicy::NonRotating,
+    });
+    let rollout_server = Server::from_config(
+        rollout_config,
+        setup.server.file.clone(),
+        setup.server.binding.clone(),
+        setup.server.scopes.clone(),
+        setup.clock.clone(),
+    )
+    .unwrap();
+    assert!(rollout_server.admit(&dot_pair.access_token).is_ok());
+
+    // Rollback: remove `clients`, keep single-client `client` config.
+    let rollback_server = Server::from_config(
+        legacy_config,
+        setup.server.file.clone(),
+        setup.server.binding.clone(),
+        setup.server.scopes.clone(),
+        setup.clock.clone(),
+    )
+    .unwrap();
+    assert!(rollback_server.admit(&dot_pair.access_token).is_ok());
+    let gem_rejected = rollback_server
+        .handle(
+            "/oauth/authorize",
+            "GET",
+            "client_id=gemini&redirect_uri=https%3A%2F%2Fgemini.example%2Fcallback&response_type=code&resource=https%3A%2F%2Fgateway.example%2Fmcp&code_challenge=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&code_challenge_method=S256&state=rb",
+            None,
+            "",
+        )
+        .await;
+    assert_eq!(gem_rejected.status, 400);
 }

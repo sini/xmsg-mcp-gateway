@@ -1,6 +1,6 @@
 # Gateway authorization server
 
-Planned, not yet released. The optional `authorization_server` makes the Rust gateway an OAuth authorization server for one pre-registered hosted client. Kanidm supplies upstream login; the gateway issues its own access and rotating refresh tokens. It adds no xmsg address or mailbox. Existing hosted ChatGPT OAuth and Events acceptance measured on 2026-11-10 used the legacy provider path; it does not establish acceptance of this new authorization flow.
+Planned, not yet released. The optional `authorization_server` makes the Rust gateway an OAuth authorization server for pre-registered static hosted clients (no dynamic client registration). Kanidm supplies upstream login; the gateway issues its own access and refresh tokens. It adds no xmsg address or mailbox. Existing hosted ChatGPT OAuth and Events acceptance measured on 2026-11-10 used the legacy provider path; it does not establish acceptance of this new authorization flow.
 
 The MCP resource URL and the authorization-server issuer are distinct. MCP may remain behind a private tunnel. The gateway's authorization-server routes must be reachable over public HTTPS by the browser and hosted OAuth client:
 
@@ -79,6 +79,8 @@ The following is a fragment of the owner file, not a complete runnable configura
 The example callback is illustrative; use the actual connector URI. The local AS issuer must be an HTTPS origin without a subpath, query, fragment or userinfo. An optional root slash remains part of its exact binding; endpoint URLs still use a single `/oauth/` separator. Upstream issuer strings also match exactly, including trailing slashes. `upstream.verify` is the existing strict verifier configuration for the upstream login client, with the configured owner subject. Its client/audience identify the login client, not the hosted downstream client. Secret/certificate paths resolve against the owner file's directory. Keep secret files owner-only, never inline or committed. Unknown fields refuse startup.
 
 Include the authorization server's public Host in the existing `allowed_hosts` alongside the MCP Host, and configure legitimate browser `allowed_origins`. The OAuth routes use the same Host/Origin checks; exposing a separate issuer without these entries returns 403.
+
+Additional static clients can be registered in `authorization_server.clients` (up to 64 total clients across `client` and `clients`), each with its own `id`, `secret_file`, exact `redirect_uris`, and matching enabled grant (`hosted_client = id`). Existing single-client `authorization_server.client` configurations continue to parse identically. Each client entry also accepts optional `scopes` (subset of server scopes; defaults to all server scopes), optional `audience` (`https` URL; defaults to the local verifier `resource`), and `refresh_policy` (`"rotate"` [default] or `"non_rotating"`).
 
 | Optional field | Default | Accepted range / meaning |
 | --- | --- | --- |

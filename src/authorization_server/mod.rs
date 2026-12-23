@@ -33,13 +33,28 @@ pub enum Error {
     Database(#[from] rusqlite::Error),
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub enum RefreshPolicy {
+    #[default]
+    Rotate,
+    NonRotating,
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(serde::Serialize))]
 pub struct ClientConfig {
     pub id: String,
     pub secret_file: PathBuf,
     pub redirect_uris: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
+    #[serde(default)]
+    pub refresh_policy: RefreshPolicy,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,7 +115,10 @@ fn rate() -> usize {
 #[cfg_attr(test, derive(serde::Serialize))]
 pub struct Config {
     pub issuer: String,
-    pub client: ClientConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<ClientConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clients: Vec<ClientConfig>,
     pub upstream: UpstreamConfig,
     pub liveness: LivenessConfig,
     #[serde(default = "hour")]
@@ -127,6 +145,15 @@ type AdmissionBarrier = Arc<dyn Fn(i64) + Send + Sync>;
 #[cfg(test)]
 type LivenessBarrier = Arc<dyn Fn(i64, i64, Outcome) + Send + Sync>;
 
+pub(crate) struct RegisteredClient {
+    pub(crate) id: String,
+    pub(crate) secret: String,
+    pub(crate) redirect_uris: Vec<String>,
+    pub(crate) scopes: Vec<String>,
+    pub(crate) audience: String,
+    pub(crate) refresh_policy: RefreshPolicy,
+}
+
 pub struct Server {
     #[cfg(test)]
     pub(super) upgrade_barrier: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -141,12 +168,18 @@ pub struct Server {
     pub(crate) clock: clock::Fence,
     pub(crate) liveness: Liveness,
     pub(crate) runtime: std::sync::Mutex<protocol::State>,
+    pub(crate) clients: Vec<RegisteredClient>,
+    #[cfg(test)]
     pub(crate) client_secret: String,
     pub(crate) upstream_verifier: crate::auth::Verifier,
     pub(crate) upstream_client: reqwest::Client,
 }
 
 impl Server {
+    pub(crate) fn client_by_id(&self, id: &str) -> Option<&RegisteredClient> {
+        self.clients.iter().find(|client| client.id == id)
+    }
+
     pub fn from_config(
         config: Config,
         file: PathBuf,
@@ -156,7 +189,6 @@ impl Server {
     ) -> Result<Arc<Self>, Error> {
         if config.issuer == binding.resource
             || config.issuer != binding.issuer
-            || config.client.id != binding.hosted_client
             || scopes.is_empty()
             || !(60..=86400).contains(&config.access_ttl_secs)
             || !(3600..=7776000).contains(&config.refresh_idle_secs)
@@ -176,7 +208,52 @@ impl Server {
             return Err(Error::Configuration);
         }
         protocol::validate_upstream(&config)?;
-        let client_secret = protocol::client(&config.client)?;
+        let raw_clients: Vec<&ClientConfig> =
+            config.client.iter().chain(config.clients.iter()).collect();
+        if raw_clients.is_empty() || raw_clients.len() > 64 {
+            return Err(Error::Configuration);
+        }
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut clients = Vec::with_capacity(raw_clients.len());
+        let mut primary_secret = None;
+        for client_cfg in raw_clients {
+            if !seen_ids.insert(client_cfg.id.clone()) {
+                return Err(Error::Configuration);
+            }
+            let secret = protocol::client(client_cfg)?;
+            if client_cfg
+                .scopes
+                .iter()
+                .any(|s| !scopes.iter().any(|allowed| allowed == s))
+            {
+                return Err(Error::Configuration);
+            }
+            let client_scopes = if client_cfg.scopes.is_empty() {
+                scopes.clone()
+            } else {
+                client_cfg.scopes.clone()
+            };
+            let audience = match &client_cfg.audience {
+                Some(aud) => {
+                    protocol::validate_audience(aud)?;
+                    aud.clone()
+                }
+                None => binding.resource.clone(),
+            };
+            if client_cfg.id == binding.hosted_client {
+                primary_secret = Some(secret.clone());
+            }
+            clients.push(RegisteredClient {
+                id: client_cfg.id.clone(),
+                secret,
+                redirect_uris: client_cfg.redirect_uris.clone(),
+                scopes: client_scopes,
+                audience,
+                refresh_policy: client_cfg.refresh_policy,
+            });
+        }
+        #[cfg_attr(not(test), allow(unused_variables))]
+        let client_secret = primary_secret.ok_or(Error::Configuration)?;
         let upstream_verifier = crate::auth::Verifier::from_config(config.upstream.verify.clone())
             .map_err(|_| Error::Configuration)?;
         let upstream_client = provider_client(&config.upstream.verify)?;
@@ -195,6 +272,8 @@ impl Server {
             clock: fence,
             liveness,
             runtime: protocol::State::new(),
+            clients,
+            #[cfg(test)]
             client_secret,
             upstream_verifier,
             upstream_client,
