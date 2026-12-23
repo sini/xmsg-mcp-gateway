@@ -307,6 +307,13 @@ CASES += [
             "let Some(client) = self.client_by_id(&f.client) else {\n            return Err(Error::InvalidGrant);\n        };",
             "let client = self.client_by_id(&f.client).unwrap_or(&self.clients[0]);",
         ),
+        Edit(
+            STORE,
+            "let authority = self.authority_for(&tx, &f.grant, &f.client)?;",
+            "let authority = self.authority_for(&tx, &f.grant, &self.binding.hosted_client)?;",
+            "fn admit_in_store(",
+            "fn delivery_read_due(",
+        ),
     ),
     case(
         "family-subject",
