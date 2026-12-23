@@ -1663,3 +1663,102 @@ async fn dispatch_outcomes_are_single_static_info_records_without_request_canari
         "successful status read logged a failure outcome"
     );
 }
+
+#[tokio::test]
+async fn every_advertised_tool_carries_explicit_truthful_annotations() {
+    let (fixture, _bus) = setup().await;
+    let mut store = Store::open(&fixture.store_file).unwrap();
+    let perm = Permission {
+        targets: std::collections::BTreeSet::from(["genie@node".into()]),
+        required_scope: "identity:read".into(),
+    };
+    store
+        .set_outbound_policy(
+            "grant",
+            3,
+            &Policy {
+                send: Some(perm.clone()),
+                reply: Some(perm),
+            },
+        )
+        .unwrap();
+    let serving = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+    let (status, value, _) =
+        fixture::request(&serving, "good-token", rpc("tools/list", json!({}))).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let tools = value["result"]["tools"]
+        .as_array()
+        .expect("tools/list must return a tools array");
+    assert!(!tools.is_empty());
+
+    let mut seen = std::collections::BTreeSet::new();
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name must be a string");
+        seen.insert(name.to_owned());
+        let annotations = tool["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("tool {name} is missing explicit annotations"));
+        let read_only = annotations
+            .get("readOnlyHint")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| panic!("tool {name} is missing boolean readOnlyHint"));
+        let destructive = annotations
+            .get("destructiveHint")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| panic!("tool {name} is missing boolean destructiveHint"));
+        let open_world = annotations
+            .get("openWorldHint")
+            .and_then(|v| v.as_bool())
+            .unwrap_or_else(|| panic!("tool {name} is missing boolean openWorldHint"));
+        if !read_only {
+            assert!(
+                annotations
+                    .get("idempotentHint")
+                    .and_then(|v| v.as_bool())
+                    .is_some(),
+                "non-readOnly tool {name} must carry boolean idempotentHint"
+            );
+        }
+        let expected = match name {
+            "xmsg_identity"
+            | "xmsg_inbox"
+            | "xmsg_read_message"
+            | "xmsg_read_attachment"
+            | "xmsg_list"
+            | "xmsg_message_status" => (true, false, false),
+            "xmsg_send" | "xmsg_reply" => (false, false, true),
+            "xmsg_ack" => (false, false, false),
+            "gist_read" => (true, false, true),
+            "gist" | "gist_update" | "gist_comment" => (false, false, true),
+            other => {
+                panic!("unexpected advertised tool without verified annotation oracle: {other}")
+            }
+        };
+        assert_eq!(
+            (read_only, destructive, open_world),
+            expected,
+            "unexpected annotations for tool {name}: {annotations:?}"
+        );
+    }
+    for required in [
+        "xmsg_identity",
+        "xmsg_inbox",
+        "xmsg_read_message",
+        "xmsg_list",
+        "xmsg_send",
+        "xmsg_reply",
+        "xmsg_ack",
+        "xmsg_message_status",
+        "gist",
+        "gist_update",
+        "gist_comment",
+        "gist_read",
+    ] {
+        assert!(
+            seen.contains(required),
+            "missing advertised tool {required}"
+        );
+    }
+}

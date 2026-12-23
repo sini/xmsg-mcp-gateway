@@ -548,6 +548,28 @@ position is the file index. Read it with:
 
 Offsets and limits count bytes. The default limit is 8192, the maximum 32768; zero and larger
 limits are invalid. The configured client-frame budget can reduce the returned slice.
+
+## Tool annotations
+
+Every tool advertised by `tools/list` carries explicit MCP `annotations`. Tool annotations are
+truthful UX hints only (so clients do not treat read-only or non-destructive tools as unannotated
+destructive actions); authorization and policy enforcement never read or depend on these hints.
+
+| Tool | `readOnlyHint` | `destructiveHint` | `openWorldHint` | `idempotentHint` |
+| --- | --- | --- | --- | --- |
+| `xmsg_identity` | `true` | `false` | `false` | — |
+| `xmsg_inbox` | `true` | `false` | `false` | — |
+| `xmsg_read_message` | `true` | `false` | `false` | — |
+| `xmsg_read_attachment` | `true` | `false` | `false` | — |
+| `xmsg_list` | `true` | `false` | `false` | — |
+| `xmsg_message_status` | `true` | `false` | `false` | `true` |
+| `xmsg_ack` | `false` | `false` | `false` | `true` |
+| `xmsg_send` | `false` | `false` | `true` | `true` |
+| `xmsg_reply` | `false` | `false` | `true` | `true` |
+| `gist_read` | `true` | `false` | `true` | `true` |
+| `gist` | `false` | `false` | `true` | `true` |
+| `gist_update` | `false` | `false` | `true` | `true` |
+| `gist_comment` | `false` | `false` | `true` | `true` |
 Successful results contain the reference, `offset`, `length`, `next_offset`, `encoding`
 (`utf-8` or `base64`), `data`, and `untrusted: true`. Follow `next_offset` for more bytes;
 file contents remain data and are never interpreted by the gateway. A `pending` result
