@@ -273,7 +273,12 @@ def ci_main(shard=None):
         "commands": [],
         "status": "running",
     }
-    environment = {**os.environ, "CARGO_NET_OFFLINE": "true", "CARGO_BUILD_JOBS": "8"}
+    environment = {
+        **os.environ,
+        "CARGO_NET_OFFLINE": "true",
+        "CARGO_BUILD_JOBS": "8",
+        "CARGO_INCREMENTAL": "0",
+    }
 
     def run(argv, budget, log=None):
         item = {"argv": argv, "budget_seconds": budget, "status": "starting"}
@@ -315,6 +320,15 @@ def ci_main(shard=None):
             item["elapsed_seconds"] = time.monotonic() - started
             atomic_json(destination / "ci-bootstrap.json", receipt)
 
+    test_targets = sorted(
+        {case["target"] for case in shard_cases if case["target"] != "lib"}
+    )
+    warmup_targets = [
+        "--lib",
+        "--bin",
+        "xmsg-mcp-gateway",
+        *[arg for target in test_targets for arg in ("--test", target)],
+    ]
     with tempfile.TemporaryDirectory(prefix="gateway-migration-ci-") as temporary:
         scratch = Path(temporary)
         evidence = scratch / "evidence"
@@ -329,6 +343,7 @@ def ci_main(shard=None):
                     "--offline",
                     "-j4",
                     "--no-run",
+                    *warmup_targets,
                     "--target-dir",
                     str(scratch / "seed"),
                 ],
@@ -515,6 +530,7 @@ def main():
         environment = {
             **os.environ,
             "CARGO_TARGET_DIR": str(target),
+            "CARGO_INCREMENTAL": "0",
             BUILD_NONCE: nonce,
         }
         selection = ["--lib"] if case["target"] == "lib" else ["--test", case["target"]]
