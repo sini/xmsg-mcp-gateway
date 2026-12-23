@@ -6152,6 +6152,7 @@ async fn multi_client_tokens_are_isolated_with_distinct_scopes_and_refresh_polic
         redirect_uris: vec!["https://gemini.example/oauth/callback".into()],
         scopes: vec!["identity:read".into()],
         audience: Some("https://gateway.example/mcp".into()),
+        client_type: ClientType::Confidential,
         refresh_policy: RefreshPolicy::NonRotating,
     });
     setup.server = Server::from_config(
@@ -6356,6 +6357,7 @@ async fn multi_client_cross_client_code_refresh_revoke_and_redirect_isolation() 
         redirect_uris: vec!["https://gemini.example/oauth/callback".into()],
         scopes: vec!["identity:read".into()],
         audience: None,
+        client_type: ClientType::Confidential,
         refresh_policy: RefreshPolicy::Rotate,
     });
     setup.server = Server::from_config(
@@ -6513,6 +6515,7 @@ async fn single_client_config_restart_and_rollback_compatibility() {
         redirect_uris: vec!["https://gemini.example/callback".into()],
         scopes: vec!["identity:read".into()],
         audience: None,
+        client_type: ClientType::Confidential,
         refresh_policy: RefreshPolicy::NonRotating,
     });
     let rollout_server = Server::from_config(
@@ -6545,4 +6548,78 @@ async fn single_client_config_restart_and_rollback_compatibility() {
         )
         .await;
     assert_eq!(gem_rejected.status, 400);
+}
+
+#[test]
+fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
+    use std::os::unix::fs::PermissionsExt;
+    let setup = Setup::new();
+    let pub_secret = setup._files.path().join("pub-client");
+    std::fs::write(&pub_secret, b"ddddddddddddddddddddddddddddddddddddddddddd").unwrap();
+    std::fs::set_permissions(&pub_secret, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Public client + non_rotating is refused at config validation (RFC 9700 §§2.2.2/4.14).
+    let mut bad_config: Config =
+        serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
+    bad_config.clients.push(ClientConfig {
+        id: "public-cli".into(),
+        secret_file: pub_secret.clone(),
+        redirect_uris: vec!["https://cli.example/callback".into()],
+        scopes: vec![],
+        audience: None,
+        client_type: ClientType::Public,
+        refresh_policy: RefreshPolicy::NonRotating,
+    });
+    assert!(matches!(
+        Server::from_config(
+            bad_config,
+            setup.server.file.clone(),
+            setup.server.binding.clone(),
+            setup.server.scopes.clone(),
+            setup.clock.clone(),
+        ),
+        Err(Error::Configuration)
+    ));
+
+    // Public client + default Rotate is accepted.
+    let mut pub_rotate_config: Config =
+        serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
+    pub_rotate_config.clients.push(ClientConfig {
+        id: "public-cli".into(),
+        secret_file: pub_secret.clone(),
+        redirect_uris: vec!["https://cli.example/callback".into()],
+        scopes: vec![],
+        audience: None,
+        client_type: ClientType::Public,
+        refresh_policy: RefreshPolicy::Rotate,
+    });
+    assert!(Server::from_config(
+        pub_rotate_config,
+        setup.server.file.clone(),
+        setup.server.binding.clone(),
+        setup.server.scopes.clone(),
+        setup.clock.clone(),
+    )
+    .is_ok());
+
+    // Confidential client + non_rotating is accepted.
+    let mut conf_non_rot_config: Config =
+        serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
+    conf_non_rot_config.clients.push(ClientConfig {
+        id: "conf-dot".into(),
+        secret_file: pub_secret,
+        redirect_uris: vec!["https://dot.example/callback".into()],
+        scopes: vec![],
+        audience: None,
+        client_type: ClientType::Confidential,
+        refresh_policy: RefreshPolicy::NonRotating,
+    });
+    assert!(Server::from_config(
+        conf_non_rot_config,
+        setup.server.file.clone(),
+        setup.server.binding.clone(),
+        setup.server.scopes.clone(),
+        setup.clock.clone(),
+    )
+    .is_ok());
 }

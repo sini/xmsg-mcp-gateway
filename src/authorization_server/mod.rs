@@ -42,6 +42,15 @@ pub enum RefreshPolicy {
     NonRotating,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(serde::Serialize))]
+pub enum ClientType {
+    #[default]
+    Confidential,
+    Public,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(serde::Serialize))]
@@ -53,6 +62,8 @@ pub struct ClientConfig {
     pub scopes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audience: Option<String>,
+    #[serde(default)]
+    pub client_type: ClientType,
     #[serde(default)]
     pub refresh_policy: RefreshPolicy,
 }
@@ -218,6 +229,11 @@ impl Server {
         let mut primary_secret = None;
         for client_cfg in raw_clients {
             if !seen_ids.insert(client_cfg.id.clone()) {
+                return Err(Error::Configuration);
+            }
+            if client_cfg.client_type == ClientType::Public
+                && client_cfg.refresh_policy == RefreshPolicy::NonRotating
+            {
                 return Err(Error::Configuration);
             }
             let secret = protocol::client(client_cfg)?;
