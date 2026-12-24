@@ -74,7 +74,13 @@ async fn start_bus(setup: &mut Setup) -> Bus {
                         let ready=json!({"status":"ok","address":"gateway@bus","node":"bus","reply_ttl_secs":604800,"idempotency_ttl_secs":604800,"svc_queue_cap":1000,"max_body_bytes":65536});
                         if !mock_write_reply(stream.get_mut(),&ready).await{return;}
                         loop {
-                            line.clear();if stream.read_line(&mut line).await.unwrap()==0 {break;}
+                            line.clear();
+                            match stream.read_line(&mut line).await {
+                                Ok(0) => break,
+                                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                                Err(e) => panic!("mock bus read failed: {e}"),
+                                Ok(_) => {}
+                            }
                             let frame:Value=serde_json::from_str(&line).unwrap();
                             let reply=match frame["action"].as_str().unwrap() {
                                 "poll"=>queued.lock().unwrap().front().cloned().unwrap_or(json!({"action":"timeout"})),
@@ -818,4 +824,122 @@ async fn serving_and_cutover_reject_invalid_custody_limits_as_configuration_erro
         run_cutover().unwrap(),
         crate::authorization_server::Cutover::Complete
     );
+}
+
+#[tokio::test]
+async fn restart_drains_valid_subscription_in_order_but_expired_waits_for_renewal() {
+    async fn start(setup: &Setup) -> Serving {
+        Serving::from_owner_file_with_transport(&setup.provider.config_file, setup.callback.clone())
+            .await
+            .unwrap()
+    }
+
+    async fn stop(serving: Serving) {
+        serving
+            .state
+            .event_worker
+            .as_ref()
+            .unwrap()
+            .shutdown()
+            .await;
+        serving
+            .state
+            .messaging
+            .as_ref()
+            .unwrap()
+            .session
+            .shutdown()
+            .await
+            .unwrap();
+    }
+
+    for expired in [false, true] {
+        let mut setup = Setup::new();
+        let bus = start_bus(&mut setup).await;
+        let first = start(&setup).await;
+        let request = json!({"name":events::EVENT_NAME,"arguments":{},"delivery":{
+            "mode":"webhook","url":"https://callback.example/wake",
+            "secret":crate::events_test_support::secret(4)},"cursor":null});
+        call(&first, "events/subscribe", request.clone()).await;
+        first.state.event_worker.as_ref().unwrap().shutdown().await;
+        // Leave real ingress running until each queued event is durably acknowledged.
+        let ids = ["third", "first", "second"];
+        for id in ids {
+            bus.pending
+                .lock()
+                .unwrap()
+                .push_back(json!({"action":"deliver","messageId":id,
+                "fromName":"sender","text":"test","envelope":"fixture",
+                "origin":{"id":null,"service":"sender","node":"peer"},"inReplyTo":null}));
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while bus.acked.lock().unwrap().len() < ids.len() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*bus.acked.lock().unwrap(), ids);
+        stop(first).await;
+        assert!(setup.callback.events.lock().unwrap().is_empty());
+        if expired {
+            assert_eq!(
+                setup
+                    .db()
+                    .execute("UPDATE event_subscriptions SET expires=1", [])
+                    .unwrap(),
+                1
+            );
+        }
+        let restarted = start(&setup).await;
+        let ready = std::time::Instant::now();
+        if expired {
+            assert_eq!(
+                event_dispatch::tick(&setup.runtime(), "bus", "gateway@bus")
+                    .await
+                    .unwrap(),
+                event_dispatch::Tick::Idle
+            );
+            assert!(setup.callback.events.lock().unwrap().is_empty());
+            call(&restarted, "events/subscribe", request).await;
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while setup.callback.events.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            eprintln!(
+                "first callback after restart: {:?}, renewed={expired}",
+                ready.elapsed()
+            );
+            while setup
+                .db()
+                .query_row(
+                    "SELECT count(*) FROM custody_outbox WHERE state='accepted' AND attempts=1",
+                    [],
+                    |r| r.get::<_, i64>(0),
+                )
+                .unwrap()
+                != ids.len() as i64
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop(restarted).await;
+        assert_eq!(
+            event_dispatch::tick(&setup.runtime(), "bus", "gateway@bus")
+                .await
+                .unwrap(),
+            event_dispatch::Tick::Idle
+        );
+        let callbacks = setup.callback.events.lock().unwrap();
+        let delivered: Vec<Value> = callbacks
+            .iter()
+            .map(|(_, body)| {
+                serde_json::from_slice::<Value>(body).unwrap()["data"]["message_id"].clone()
+            })
+            .collect();
+        assert_eq!(delivered, ids);
+    }
 }
