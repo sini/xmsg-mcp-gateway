@@ -2077,6 +2077,9 @@ async fn mcp_request(
                 };
                 let (bus, mailbox) = messaging.session.custody_scope();
                 let (bus, mailbox) = (bus.to_owned(), mailbox.to_owned());
+                if operation == "xmsg_read_message" {
+                    tracing::info!(target: "gateway_dispatch", operation, "dispatch");
+                }
                 let result = tokio::task::spawn_blocking(move || {
                     reads::dispatch(store, &identity, &bus, &mailbox, request)
                 })
@@ -2087,6 +2090,9 @@ async fn mcp_request(
                         diagnostic::emit(operation, class, kind);
                     }
                     Err(_) => diagnostic::emit(operation, "pre_effect_unavailable", "worker_join"),
+                    Ok(Ok(_)) if operation == "xmsg_read_message" => {
+                        diagnostic::emit(operation, "success", "ok")
+                    }
                     Ok(Ok(_)) => {}
                 }
                 return match result {
@@ -2137,17 +2143,25 @@ async fn mcp_request(
                     std::time::Instant::now(),
                 )
                 .await
-                .map(|mut listed| {
+                .map(|(mut listed, fallback)| {
                     listed.mask_context(&messaging.context_mask);
-                    listed
+                    (listed, fallback)
                 });
                 if let Err(error) = &result {
                     let (class, kind) = diagnostic::outbound(error);
                     diagnostic::emit(operation, class, kind);
                 }
                 return match result {
-                    Ok(listed) => match serde_json::to_value(listed) {
-                        Ok(data) => rpc_result(&id, tool_result(data)),
+                    Ok((listed, fallback)) => match serde_json::to_value(listed) {
+                        Ok(data) => {
+                            match fallback {
+                                Some(kind) => {
+                                    diagnostic::emit(operation, "pre_effect_unavailable", kind)
+                                }
+                                None => diagnostic::emit(operation, "success", "ok"),
+                            }
+                            rpc_result(&id, tool_result(data))
+                        }
                         Err(_) => {
                             diagnostic::emit(operation, "pre_effect_unavailable", "encoding");
                             tool_unavailable(&id, false)

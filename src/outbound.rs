@@ -1306,6 +1306,7 @@ pub async fn list(
         store, service, verifier, &context, arguments, limits, started,
     )
     .await
+    .map(|(listed, _)| listed)
 }
 
 pub(crate) async fn list_verified(
@@ -1316,7 +1317,7 @@ pub(crate) async fn list_verified(
     arguments: &ListArguments,
     limits: &Limits,
     started: std::time::Instant,
-) -> Result<FilteredList, Error> {
+) -> Result<(FilteredList, Option<&'static str>), Error> {
     limits.validate()?;
     arguments.validate()?;
     let store_file = store.file.clone();
@@ -1345,15 +1346,19 @@ pub(crate) async fn list_verified(
         .as_deref()
         .is_some_and(|node| !permission.names_node(node))
     {
-        return Ok(FilteredList {
-            recipients: Vec::new(),
-            nodes: Vec::new(),
-            total: 0,
-            truncated: false,
-            coverage: None,
-        });
+        return Ok((
+            FilteredList {
+                recipients: Vec::new(),
+                nodes: Vec::new(),
+                total: 0,
+                truncated: false,
+                coverage: None,
+            },
+            None,
+        ));
     }
     let remaining = limits.timeout.saturating_sub(started.elapsed());
+    let mut fallback = None;
     let mut listed = match tokio::time::timeout(
         remaining,
         service.client.list(xmsg::client::ListQuery {
@@ -1378,7 +1383,7 @@ pub(crate) async fn list_verified(
             } else {
                 "not_found"
             };
-            crate::dispatch_outcome::emit("xmsg_list", "pre_effect_unavailable", kind);
+            fallback = Some(kind);
             xmsg::client::ListResult {
                 recipients: Vec::new(),
                 nodes: Vec::new(),
@@ -1411,7 +1416,7 @@ pub(crate) async fn list_verified(
         None
     };
     require_current(context, &Store::open_for_dispatch(&store_file)?)?;
-    filter_recipients(&policy, arguments, listed)
+    filter_recipients(&policy, arguments, listed).map(|listed| (listed, fallback))
 }
 
 async fn verify_context(
