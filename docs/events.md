@@ -222,6 +222,12 @@ delivering after a refused renewal if its own credential and grant remain valid.
 A replacement signing key is verified again. For 300 seconds the gateway signs
 with both old and new keys; a third rotation during that window conflicts.
 Subscription state, rotation and encrypted credentials survive gateway restart.
+The worker checks for due deliveries at startup and then waits 250 ms between
+checks. A valid subscription needs no refresh to drain pending rows in order.
+An expired subscription waits for renewal. The renewal log's `released` count
+measures transitions back to pending and excludes rows already pending.
+Compare the container start time with expiry when diagnosing a gap. A pod can
+be scheduled long before its gateway process starts.
 
 For a legacy bearer subscription, a due delivery introspects the stored access token and checks exact identity,
 Events scope, current grant/revision, item eligibility and subscription generation

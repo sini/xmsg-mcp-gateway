@@ -341,17 +341,20 @@ record for each non-success tool result. Its `operation`, `class` and `kind` are
 closed static labels. Classes are `pre_effect_unavailable`, `pending`, `unknown`,
 `denied`, `conflict` and `invalid`. Known xmsg refusal codes use static labels;
 other peer-supplied codes become `unrecognized`. No addresses, request IDs,
-arguments, bodies, tokens or error Debug/Display values are logged. Existing
-content-free dispatch-start events remain unchanged. A successful call adds no
-outcome record; a successful status read stays quiet even when its historical
-result is pending or unknown.
+arguments, bodies, tokens or error Debug/Display values are logged.
+`xmsg_list` and `xmsg_read_message` each log a content-free dispatch start.
+For these two operations, the handler also logs one
+`class="success" kind="ok"` outcome when it prepares a successful response.
+This includes an empty authorized list and a completed lookup that finds no
+message. It does not prove the client received the response. Other successful
+calls stay quiet, including status reads of pending or unknown results.
 
 Pending/unknown results can already have lost the original cause; their kind is
 honestly `pending` or `unknown`, rather than a guessed transport error. A local
 ACK with uncertain commit state logs `unknown`. The existing unknown-peer list
 fallback still returns an empty list, but now records the static
-`xmsg_list/pre_effect_unavailable/unknown_peer` diagnostic before that cause is
-erased. Predispatch rejection and protocol Events calls are outside this tool
+`xmsg_list/pre_effect_unavailable/unknown_peer` diagnostic instead of a success record.
+Predispatch rejection and protocol Events calls are outside this tool
 outcome stream.
 
 A content-free event marks each real store-open attempt and identity-tool dispatch;

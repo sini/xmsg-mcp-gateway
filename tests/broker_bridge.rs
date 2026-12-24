@@ -1584,7 +1584,7 @@ fn assert_static_outcome(capture: &OutcomeCapture, operation: &str, class: &str,
     assert_eq!(
         outcomes.len(),
         1,
-        "dispatch failure did not log exactly one INFO outcome: {text}"
+        "dispatch did not log exactly one INFO outcome: {text}"
     );
     assert_eq!(outcomes[0].get("operation").unwrap(), operation);
     assert_eq!(outcomes[0].get("class").unwrap(), class);
@@ -1629,6 +1629,25 @@ async fn dispatch_outcomes_are_single_static_info_records_without_request_canari
         "unknown_peer",
     );
     *bus.list_error.lock().unwrap() = None;
+    for (operation, arguments) in [
+        ("xmsg_list", json!({})),
+        ("xmsg_list", json!({"node":"CANARY_NODE_34"})),
+        (
+            "xmsg_read_message",
+            json!({"message_id":"CANARY_MESSAGE_34"}),
+        ),
+    ] {
+        let (value, capture) = captured_call(
+            &serving,
+            rpc(
+                "tools/call",
+                json!({"name": operation, "arguments": arguments}),
+            ),
+        )
+        .await;
+        assert_eq!(value["result"]["isError"], false, "{value}");
+        assert_static_outcome(&capture, operation, "success", "ok");
+    }
     for (operation, arguments) in [
         (
             "xmsg_reply",
