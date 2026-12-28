@@ -321,7 +321,20 @@ async fn per_peer_concurrency_cap_returns_retry_after_without_starving_other_pee
     let body_bytes = to_bytes(refused.into_body(), 65536).await.unwrap();
     let body: Value = serde_json::from_slice(&body_bytes).unwrap();
     assert_eq!(body["error"]["code"], -32004);
-    assert_eq!(body["error"]["data"]["submitted"], json!(false));
+    assert!(
+        !body["error"]["data"]
+            .as_object()
+            .unwrap()
+            .contains_key("submitted"),
+        "read 503 must omit submitted: {body}"
+    );
+    assert!(
+        !body["error"]["data"]
+            .as_object()
+            .unwrap()
+            .contains_key("retry"),
+        "read 503 must omit retry: {body}"
+    );
     assert_eq!(body["error"]["data"]["retryable"], json!(true));
     assert_eq!(
         body["error"]["data"]["reason"],
@@ -420,6 +433,7 @@ async fn per_peer_storage_caps_refuse_new_intake_without_eviction_or_cross_peer_
     let body_a: Value = serde_json::from_slice(&body_a_bytes).unwrap();
     assert_eq!(body_a["error"]["code"], -32004);
     assert_eq!(body_a["error"]["data"]["submitted"], json!(false));
+    assert_eq!(body_a["error"]["data"]["retry"], json!("same request_id"));
     assert_eq!(body_a["error"]["data"]["retryable"], json!(true));
     assert_eq!(
         body_a["error"]["data"]["reason"],
@@ -850,6 +864,170 @@ async fn single_peer_global_cap_returns_200_and_allows_differing_xmsg_service() 
     assert_eq!(status2, StatusCode::OK, "{body2}");
     assert_eq!(body2["error"]["code"], json!(-32004));
     assert_eq!(body2["error"]["data"]["submitted"], json!(false));
+
+    reg_task.abort();
+    agent_task.abort();
+}
+
+#[tokio::test]
+async fn per_peer_concurrency_refuses_send_retry_with_request_id_hint_and_preserves_receipt() {
+    let mut fixture = Fixture::new();
+    let directory = fixture.keys._directory.path().to_path_buf();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key_file = directory.join("events-key");
+    {
+        let mut store = Store::open(&fixture.store_file).unwrap();
+        migrate_all(&mut store, &key_file);
+        store
+            .set_outbound_policy("grant", 2, &send_policy())
+            .unwrap();
+    }
+
+    let reg_sock = directory.join("register-conc.sock");
+    let agent_sock = directory.join("agent-conc.sock");
+    let reg_task = spawn_mock_register_socket(&reg_sock, "gateway");
+
+    let send_entered = Arc::new(Notify::new());
+    let send_release = Arc::new(Notify::new());
+    let send_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let agent_task = {
+        let send_entered = send_entered.clone();
+        let send_release = send_release.clone();
+        let send_count = send_count.clone();
+        let listener = tokio::net::UnixListener::bind(&agent_sock).unwrap();
+        std::fs::set_permissions(&agent_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let send_entered = send_entered.clone();
+                let send_release = send_release.clone();
+                let send_count = send_count.clone();
+                connections.spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).await.unwrap() == 0 {
+                        return;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap_or(json!({}));
+                    let response = if matches!(
+                        req.get("action").and_then(|v| v.as_str()),
+                        Some("send" | "send_service")
+                    ) || req.get("to").is_some()
+                    {
+                        send_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        send_entered.notify_one();
+                        send_release.notified().await;
+                        json!({"status":"ok","message_id":"msg-conc-1","address":"receiver@bus","outcome":"delivered"})
+                    } else if req.get("action").and_then(|v| v.as_str()) == Some("list") {
+                        json!({
+                            "status": "ok",
+                            "nodes": [{"node": "bus", "status": "ok"}],
+                            "recipients": [{
+                                "address": "receiver@bus",
+                                "node": "bus",
+                                "kind": "service",
+                                "harness": "svc",
+                                "status": "live",
+                                "label": "receiver",
+                                "user": "fixture-user"
+                            }],
+                            "total": 1,
+                            "truncated": false
+                        })
+                    } else {
+                        json!({"status":"ok","sessions":[]})
+                    };
+                    stream
+                        .get_mut()
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .unwrap();
+                });
+            }
+        })
+    };
+
+    fixture.config["request_timeout_ms"] = json!(60000);
+    fixture.config["messaging"] = json!({
+        "xmsg": xmsg_peer_config("gateway", &reg_sock, &agent_sock),
+        "manifest": {
+            "reply_ttl_secs": 604800,
+            "idempotency_ttl_secs": 604800,
+            "svc_queue_cap": 1000,
+            "dedup_lifetime_secs": 604800,
+            "max_framed_bytes": 65536
+        },
+        "result_recovery_secs": 604800,
+        "submission_timeout_ms": 5000,
+        "max_reservations": 100,
+        "max_retained_bytes": 1048576,
+        "per_peer_max_in_flight": 1
+    });
+    std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
+
+    let serving = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+
+    let router = serving.router();
+    let first_send = Request::builder()
+        .method("POST")
+        .uri("/mcp")
+        .header("host", "gateway.example")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer good-token")
+        .body(Body::from(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"to":"receiver@bus","text":"pending send","request_id":"req-conc-1"}}}).to_string(),
+        ))
+        .unwrap();
+    let in_flight = tokio::spawn(async move { router.oneshot(first_send).await.unwrap() });
+    send_entered.notified().await;
+
+    // Retry while original send is still pending: 503 includes submitted: false AND retry: "same request_id".
+    let (retry_status, retry_body, _) = request(
+        &serving,
+        "good-token",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"to":"receiver@bus","text":"pending send","request_id":"req-conc-1"}}}),
+    )
+    .await;
+    assert_eq!(retry_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(retry_body["error"]["code"], json!(-32004));
+    assert_eq!(
+        retry_body["error"]["data"]["reason"],
+        json!("peer_concurrency_limit")
+    );
+    assert_eq!(retry_body["error"]["data"]["submitted"], json!(false));
+    assert_eq!(
+        retry_body["error"]["data"]["retry"],
+        json!("same request_id")
+    );
+
+    // Release original send -> succeeds and stores receipt.
+    send_release.notify_one();
+    let first_resp = in_flight.await.unwrap();
+    assert_eq!(first_resp.status(), StatusCode::OK);
+    let first_body: Value =
+        serde_json::from_slice(&to_bytes(first_resp.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(
+        first_body["result"]["structuredContent"]["state"],
+        json!("confirmed")
+    );
+    let receipt = first_body["result"]["structuredContent"]["receipt"].clone();
+
+    // Later retry with same request_id returns the original receipt with only 1 upstream submission.
+    let (replay_status, replay_body, _) = request(
+        &serving,
+        "good-token",
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"to":"receiver@bus","text":"pending send","request_id":"req-conc-1"}}}),
+    )
+    .await;
+    assert_eq!(replay_status, StatusCode::OK);
+    assert_eq!(
+        replay_body["result"]["structuredContent"]["receipt"],
+        receipt
+    );
+    assert_eq!(send_count.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     reg_task.abort();
     agent_task.abort();

@@ -1296,8 +1296,28 @@ fn tool_unavailable(id: &Value, pre_effect: bool) -> Response {
     )
 }
 
-fn peer_capacity_refusal(id: &Value, operation: &'static str, reason: &'static str) -> Response {
+fn peer_capacity_refusal(
+    id: &Value,
+    operation: &'static str,
+    reason: &'static str,
+    request_id_retry: bool,
+) -> Response {
     diagnostic::emit(operation, "unavailable", reason);
+    let data = if request_id_retry {
+        json!({
+            "submitted": false,
+            "retry": "same request_id",
+            "retryable": true,
+            "reason": reason,
+            "operation": operation
+        })
+    } else {
+        json!({
+            "retryable": true,
+            "reason": reason,
+            "operation": operation
+        })
+    };
     let mut response = (
         StatusCode::SERVICE_UNAVAILABLE,
         Json(json!({
@@ -1306,12 +1326,7 @@ fn peer_capacity_refusal(id: &Value, operation: &'static str, reason: &'static s
             "error": {
                 "code": -32004,
                 "message": "Peer capacity exhausted",
-                "data": {
-                    "submitted": false,
-                    "retryable": true,
-                    "reason": reason,
-                    "operation": operation
-                }
+                "data": data
             }
         })),
     )
@@ -1601,7 +1616,7 @@ async fn broker_call(
         return StatusCode::FORBIDDEN.into_response();
     };
     let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
-        return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+        return peer_capacity_refusal(&id, operation, "peer_concurrency_limit", true);
     };
     let snapshot = match peer_session.session.snapshot() {
         Ok(s) => s,
@@ -1683,7 +1698,7 @@ async fn broker_call(
             rpc_error(&id, -32602, "complete outbound text exceeds bound")
         }
         Ok(Ok(Err((_, outbound::Error::PeerCapacity)))) => {
-            peer_capacity_refusal(&id, operation, "peer_storage_limit")
+            peer_capacity_refusal(&id, operation, "peer_storage_limit", true)
         }
         Ok(Ok(Err((true, _)))) => pending_response(&pending),
         Ok(Ok(Err((false, _)))) => tool_unavailable(&id, true),
@@ -1726,7 +1741,7 @@ async fn messaging_call(
         return StatusCode::FORBIDDEN.into_response();
     };
     let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
-        return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+        return peer_capacity_refusal(&id, operation, "peer_concurrency_limit", true);
     };
     let snapshot = match peer_session.session.snapshot() {
         Ok(snapshot) => snapshot,
@@ -1827,7 +1842,7 @@ async fn messaging_call(
             rpc_error(&id, -32602, "complete outbound text exceeds bound")
         }
         Err(outbound::Error::PeerCapacity) => {
-            peer_capacity_refusal(&id, operation, "peer_storage_limit")
+            peer_capacity_refusal(&id, operation, "peer_storage_limit", true)
         }
         Err(_) => tool_unavailable(&id, true),
     }
@@ -2099,7 +2114,7 @@ async fn mcp_request(
                     return StatusCode::FORBIDDEN.into_response();
                 };
                 let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
-                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit", false);
                 };
                 let (bus, mailbox) = peer_session.session.custody_scope();
                 let (bus, mailbox) = (bus.to_owned(), mailbox.to_owned());
@@ -2230,7 +2245,7 @@ async fn mcp_request(
                     return StatusCode::FORBIDDEN.into_response();
                 }
                 let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
-                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit", false);
                 };
                 let arguments =
                     match serde_json::from_value::<attachments::ReadArguments>(call.arguments) {
@@ -2290,7 +2305,7 @@ async fn mcp_request(
                     return StatusCode::FORBIDDEN.into_response();
                 };
                 let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
-                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit", false);
                 };
                 let request = match call.name.as_str() {
                     "xmsg_inbox" => serde_json::from_value::<reads::InboxArguments>(call.arguments)
@@ -2346,7 +2361,7 @@ async fn mcp_request(
                     return StatusCode::FORBIDDEN.into_response();
                 };
                 let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
-                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit", false);
                 };
                 let snapshot = match peer_session.session.snapshot() {
                     Ok(snapshot) => snapshot,
@@ -2430,7 +2445,7 @@ async fn mcp_request(
                     return StatusCode::FORBIDDEN.into_response();
                 };
                 let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
-                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit", false);
                 };
                 data["messaging_status"] = peer_session.session.status();
                 if let Some(events) = app.resolve_peer_events(&identity, &grant) {
@@ -2470,7 +2485,7 @@ async fn mcp_request(
                 return StatusCode::FORBIDDEN.into_response();
             };
             let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
-                return peer_capacity_refusal(&id, "events", "peer_concurrency_limit");
+                return peer_capacity_refusal(&id, "events", "peer_concurrency_limit", false);
             };
             let (bus, mailbox) = peer_session.session.custody_scope();
             let result = match rpc.method.as_str() {
