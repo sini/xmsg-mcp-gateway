@@ -183,9 +183,10 @@ own entrypoint, `--state <store> <command>`, with no shell:
 4. `store-migrate-*` on the real store, in the gateway's order, each with
    `--if-needed`: `migrate-custody`, `migrate-outbound`, `migrate-retirement`,
    `migrate-custody-summaries`, `migrate-events` (with `--key-file` when
-   `store.eventsKey` is set), `migrate-profiles`, `migrate-attachments`, and
-   `migrate-authorization-server` when `store.authorizationServer` is set. Run that
-   last one only in a maintenance window (see the [authorization server](authorization-server.md) guide).
+   `store.eventsKey` is set), `migrate-profiles`, `migrate-attachments`,
+   `migrate-authorization-server` when `store.authorizationServer` is set (run that
+   one only in a maintenance window; see the [authorization server](authorization-server.md)
+   guide), `migrate-peer-identity`, and `migrate-outbound-owner`.
 5. With `store.bootstrap.enabled`: `store-enroll-<id>` runs `enroll --if-needed`
    after migrations. An exact existing binding preserves revision and enablement;
    a different binding refuses without replacement. A newly enrolled grant is disabled.

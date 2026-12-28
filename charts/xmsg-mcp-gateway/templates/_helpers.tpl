@@ -156,6 +156,8 @@ capabilities:
   (list "migrate-profiles")
   (list "migrate-attachments") -}}
 {{- if $ctx.Values.store.authorizationServer }}{{ $steps = append $steps (list "migrate-authorization-server") }}{{ end -}}
+{{- $steps = append $steps (list "migrate-peer-identity") -}}
+{{- $steps = append $steps (list "migrate-outbound-owner") -}}
 {{- range $steps }}
 {{ include "gw.storeStep" (dict "ctx" $ctx "name" (printf "%s-%s" $.prefix (first .)) "store" $.store "args" (concat (list (first .) "--if-needed") (rest .))) }}
 {{- end -}}

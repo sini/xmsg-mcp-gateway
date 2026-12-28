@@ -181,7 +181,11 @@ def assertions(docs, vals):
     # 3. migration chain
     store = vals.get("store", {})
     grants = [g["id"] for g in store.get("grants", [])]
-    migs = MIGRATIONS + (["migrate-authorization-server"] if store.get("authorizationServer") else [])
+    migs = (
+        MIGRATIONS
+        + (["migrate-authorization-server"] if store.get("authorizationServer") else [])
+        + ["migrate-peer-identity", "migrate-outbound-owner"]
+    )
     want = ["prepare"]
     if store.get("bootstrap", {}).get("enabled"):
         want += ["store-init"]
