@@ -342,9 +342,10 @@ closed static labels. Classes are `pre_effect_unavailable`, `pending`, `unknown`
 `denied`, `conflict` and `invalid`. Known xmsg refusal codes use static labels;
 other peer-supplied codes become `unrecognized`. No addresses, request IDs,
 arguments, bodies, tokens or error Debug/Display values are logged.
-`xmsg_list` and `xmsg_read_message` each log a content-free dispatch start.
-For these two operations, the handler also logs one
-`class="success" kind="ok"` outcome when it prepares a successful response.
+`xmsg_list` and `xmsg_read_message` each log a content-free dispatch start naming
+the authenticated peer's `service`. For these two operations, the handler also
+logs one `class="success" kind="ok"` outcome with `service` when it prepares a
+successful response.
 This includes an empty authorized list and a completed lookup that finds no
 message. It does not prove the client received the response. Other successful
 calls stay quiet, including status reads of pending or unknown results.

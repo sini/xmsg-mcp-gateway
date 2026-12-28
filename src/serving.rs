@@ -2319,8 +2319,9 @@ async fn mcp_request(
                 };
                 let (bus, mailbox) = peer_session.session.custody_scope();
                 let (bus, mailbox) = (bus.to_owned(), mailbox.to_owned());
+                let service_name = identity.service().to_owned();
                 if operation == "xmsg_read_message" {
-                    tracing::info!(target: "gateway_dispatch", operation, "dispatch");
+                    tracing::info!(target: "gateway_dispatch", service = %service_name, operation, "dispatch");
                 }
                 let result = tokio::task::spawn_blocking(move || {
                     reads::dispatch(store, &identity, &bus, &mailbox, request)
@@ -2333,7 +2334,7 @@ async fn mcp_request(
                     }
                     Err(_) => diagnostic::emit(operation, "pre_effect_unavailable", "worker_join"),
                     Ok(Ok(_)) if operation == "xmsg_read_message" => {
-                        diagnostic::emit(operation, "success", "ok")
+                        diagnostic::emit_for_service(&service_name, operation, "success", "ok")
                     }
                     Ok(Ok(_)) => {}
                 }
@@ -2381,7 +2382,7 @@ async fn mcp_request(
                     }
                 };
                 let mut list_store = store;
-                tracing::info!(target: "gateway_dispatch", operation = "xmsg_list", "dispatch");
+                tracing::info!(target: "gateway_dispatch", service = %identity.service(), operation = "xmsg_list", "dispatch");
                 let result = outbound::list_verified(
                     &mut list_store,
                     &snapshot.endpoint,
@@ -2407,7 +2408,12 @@ async fn mcp_request(
                                 Some(kind) => {
                                     diagnostic::emit(operation, "pre_effect_unavailable", kind)
                                 }
-                                None => diagnostic::emit(operation, "success", "ok"),
+                                None => diagnostic::emit_for_service(
+                                    identity.service(),
+                                    operation,
+                                    "success",
+                                    "ok",
+                                ),
                             }
                             rpc_result(&id, tool_result(data))
                         }

@@ -4,6 +4,21 @@ use crate::{auth, event_store, events, grants, outbound, reads, recovery, sessio
 pub(crate) fn emit(operation: &'static str, class: &'static str, kind: &'static str) {
     tracing::info!(target: "gateway_dispatch", operation, class, kind, "dispatch outcome");
 }
+pub(crate) fn emit_for_service(
+    service: &str,
+    operation: &'static str,
+    class: &'static str,
+    kind: &'static str,
+) {
+    tracing::info!(
+        target: "gateway_dispatch",
+        service,
+        operation,
+        class,
+        kind,
+        "dispatch outcome"
+    );
+}
 pub(crate) fn operation(name: &str) -> &'static str {
     match name {
         "xmsg_send" => "xmsg_send",

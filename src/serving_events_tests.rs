@@ -844,22 +844,12 @@ async fn restart_drains_valid_subscription_in_order_but_expired_waits_for_renewa
     }
 
     async fn stop(serving: Serving) {
-        serving
-            .state
-            .event_worker
-            .as_ref()
-            .unwrap()
-            .shutdown()
-            .await;
-        serving
-            .state
-            .messaging
-            .as_ref()
-            .unwrap()
-            .session
-            .shutdown()
-            .await
-            .unwrap();
+        for worker in &serving.state.event_workers {
+            worker.shutdown().await;
+        }
+        for peer in serving.state.messaging.as_ref().unwrap().sessions.values() {
+            peer.session.shutdown().await.unwrap();
+        }
     }
 
     for expired in [false, true] {
@@ -870,7 +860,9 @@ async fn restart_drains_valid_subscription_in_order_but_expired_waits_for_renewa
             "mode":"webhook","url":"https://callback.example/wake",
             "secret":crate::events_test_support::secret(4)},"cursor":null});
         call(&first, "events/subscribe", request.clone()).await;
-        first.state.event_worker.as_ref().unwrap().shutdown().await;
+        for worker in &first.state.event_workers {
+            worker.shutdown().await;
+        }
         // Leave real ingress running until each queued event is durably acknowledged.
         let ids = ["third", "first", "second"];
         for id in ids {
@@ -951,4 +943,323 @@ async fn restart_drains_valid_subscription_in_order_but_expired_waits_for_renewa
             .collect();
         assert_eq!(delivered, ids);
     }
+}
+
+#[tokio::test]
+async fn multi_peer_restart_resumes_valid_subscription_without_delay_from_expired_peer() {
+    use base64::Engine as _;
+
+    let start_peer_bus = |socket: &std::path::Path, service: &str| -> Bus {
+        let pending = Arc::new(Mutex::new(VecDeque::<Value>::new()));
+        let acked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let listener = UnixListener::bind(socket).unwrap();
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let address = format!("{service}@bus");
+        let p = pending.clone();
+        let a = acked.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let p = p.clone();
+                let a = a.clone();
+                let address = address.clone();
+                tokio::spawn(async move {
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(&mut stream);
+                    if reader.read_line(&mut line).await.unwrap() == 0 {
+                        return;
+                    }
+                    let ready = json!({
+                        "status":"ok","address":address,"node":"bus",
+                        "reply_ttl_secs":604800,"idempotency_ttl_secs":604800,
+                        "svc_queue_cap":1000,"max_body_bytes":65536
+                    });
+                    if !mock_write_reply(reader.get_mut(), &ready).await {
+                        return;
+                    }
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap() == 0 {
+                            break;
+                        }
+                        let req: Value = serde_json::from_str(&line).unwrap();
+                        let reply = match req["action"].as_str().unwrap() {
+                            "poll" => p
+                                .lock()
+                                .unwrap()
+                                .pop_front()
+                                .unwrap_or_else(|| json!({"action":"timeout"})),
+                            "ack" => {
+                                a.lock()
+                                    .unwrap()
+                                    .push(req["messageId"].as_str().unwrap().into());
+                                json!({"status":"ok"})
+                            }
+                            other => panic!("unexpected register action: {other}"),
+                        };
+                        if !mock_write_reply(reader.get_mut(), &reply).await {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Bus {
+            pending,
+            acked,
+            handle,
+        }
+    };
+
+    let mut setup = Setup::new();
+    let dir = setup.provider.keys._directory.path().to_path_buf();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut second_binding = setup.provider.binding.clone();
+    second_binding.service = "peer-b".into();
+    second_binding.issuer = "https://peer-b-issuer.example/".into();
+    second_binding.subject = "peer-b-owner".into();
+    second_binding.hosted_client = "peer-b-client".into();
+    {
+        let mut store = crate::grants::Store::open(&setup.provider.store_file).unwrap();
+        store.migrate_profiles().unwrap();
+        store.migrate_retirement().unwrap();
+        store.migrate_outbound_owner().unwrap();
+        store.enroll("grant-b", &second_binding).unwrap();
+        store.set_enabled("grant-b", 1, true).unwrap();
+    }
+
+    let reg_a = dir.join("reg-a.sock");
+    let agent_a = dir.join("agent-a.sock");
+    let reg_b = dir.join("reg-b.sock");
+    let agent_b = dir.join("agent-b.sock");
+    let bus_a = start_peer_bus(&reg_a, "gateway");
+    let bus_b = start_peer_bus(&reg_b, "peer-b");
+
+    let mut profile_a = setup.provider.config["verifier"].clone();
+    profile_a["opaque_default"] = json!(true);
+    profile_a["required_scopes"] = json!(["identity:read", "events:subscribe"]);
+    let mut profile_b = setup.provider.config["verifier"].clone();
+    profile_b["service"] = json!(second_binding.service);
+    profile_b["issuer"] = json!(second_binding.issuer);
+    profile_b["subject"] = json!(second_binding.subject);
+    profile_b["hosted_client"] = json!(second_binding.hosted_client);
+    profile_b["required_scopes"] = json!(["identity:read", "events:subscribe"]);
+
+    setup
+        .provider
+        .config
+        .as_object_mut()
+        .unwrap()
+        .remove("verifier");
+    setup.provider.config["verifier_profiles"] = json!([profile_a, profile_b]);
+    setup.provider.config["request_timeout_ms"] = json!(60000);
+    setup.provider.config["events"] = json!({
+        "grants": ["grant", "grant-b"],
+        "key_file": setup.provider.keys._directory.path().join("events-key"),
+        "dispatch_timeout_ms": 13000
+    });
+    setup.provider.config["messaging"] = json!({
+        "peers": [
+            {
+                "service": "gateway",
+                "expected_node": "bus",
+                "daemon_uid": xmsg::client::current_uid(),
+                "register_socket": reg_a,
+                "agent_socket": agent_a,
+                "operation_timeout_ms": 1000
+            },
+            {
+                "service": "peer-b",
+                "expected_node": "bus",
+                "daemon_uid": xmsg::client::current_uid(),
+                "register_socket": reg_b,
+                "agent_socket": agent_b,
+                "operation_timeout_ms": 1000
+            }
+        ],
+        "manifest": {
+            "reply_ttl_secs": 604800,
+            "idempotency_ttl_secs": 604800,
+            "svc_queue_cap": 1000,
+            "dedup_lifetime_secs": 604800,
+            "max_framed_bytes": 65536
+        },
+        "result_recovery_secs": 604800,
+        "submission_timeout_ms": 1000,
+        "max_reservations": 100,
+        "max_retained_bytes": 1048576
+    });
+    let token_b = {
+        let mut tokens = setup.provider.tokens.lock().unwrap();
+        tokens.get_mut("good-token").unwrap()["scope"] = json!("identity:read events:subscribe");
+        let mut claims = tokens["good-token"].clone();
+        claims["iss"] = json!(second_binding.issuer);
+        claims["sub"] = json!(second_binding.subject);
+        claims["client_id"] = json!(second_binding.hosted_client);
+        claims["scope"] = json!("identity:read events:subscribe");
+        let token = format!(
+            "e30.{}.signature",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        tokens.insert(token.clone(), claims);
+        token
+    };
+    std::fs::write(
+        &setup.provider.config_file,
+        setup.provider.config.to_string(),
+    )
+    .unwrap();
+
+    async fn call_for(serving: &Serving, token: &str, method: &str, params: Value) -> Value {
+        let (status, value, _) = fixture::request(serving, token, rpc(method, params)).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert!(value.get("error").is_none(), "{value}");
+        value["result"].clone()
+    }
+
+    let callback = http_callback::CallbackFixture::new(&crate::events_test_support::secret(4));
+    let serving = Serving::from_owner_file_with_transport(
+        &setup.provider.config_file,
+        callback.transport.clone(),
+    )
+    .await
+    .unwrap();
+
+    for token in ["good-token", token_b.as_str()] {
+        call_for(
+            &serving,
+            token,
+            "events/subscribe",
+            json!({
+                "name": events::EVENT_NAME,
+                "arguments": {},
+                "delivery": {
+                    "mode": "webhook",
+                    "url": callback.url,
+                    "secret": crate::events_test_support::secret(4)
+                },
+                "cursor": null
+            }),
+        )
+        .await;
+    }
+
+    // Case 1: restart with both subscriptions valid -> each peer resumes and drains its queue in order.
+    drop(serving);
+    for id in ["m-a-1", "m-a-2"] {
+        bus_a.pending.lock().unwrap().push_back(json!({
+            "action": "deliver", "messageId": id, "fromName": "x", "text": id,
+            "envelope": "e", "origin": {"id": null, "service": "sender", "node": "peer"},
+            "inReplyTo": null
+        }));
+    }
+    for id in ["m-b-1", "m-b-2"] {
+        bus_b.pending.lock().unwrap().push_back(json!({
+            "action": "deliver", "messageId": id, "fromName": "x", "text": id,
+            "envelope": "e", "origin": {"id": null, "service": "sender", "node": "peer"},
+            "inReplyTo": null
+        }));
+    }
+
+    let serving = Serving::from_owner_file_with_transport(
+        &setup.provider.config_file,
+        callback.transport.clone(),
+    )
+    .await
+    .unwrap();
+
+    let delivered_for = |mailbox: &str| -> Vec<String> {
+        callback
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|ev| ev.value["data"]["mailbox"] == mailbox)
+            .map(|ev| ev.value["data"]["message_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while delivered_for("gateway@bus").len() < 2 || delivered_for("peer-b@bus").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both valid peer subscriptions should resume and drain after restart");
+    assert_eq!(delivered_for("gateway@bus"), vec!["m-a-1", "m-a-2"]);
+    assert_eq!(delivered_for("peer-b@bus"), vec!["m-b-1", "m-b-2"]);
+
+    // Case 2: peer-b's subscription is expired across restart; gateway's valid subscription
+    // still drains promptly without delay, while peer-b waits until renewal.
+    drop(serving);
+    setup
+        .db()
+        .execute(
+            "UPDATE event_subscriptions SET expires=1 WHERE service='peer-b'",
+            [],
+        )
+        .unwrap();
+    for id in ["m-a-3", "m-a-4"] {
+        bus_a.pending.lock().unwrap().push_back(json!({
+            "action": "deliver", "messageId": id, "fromName": "x", "text": id,
+            "envelope": "e", "origin": {"id": null, "service": "sender", "node": "peer"},
+            "inReplyTo": null
+        }));
+    }
+    bus_b.pending.lock().unwrap().push_back(json!({
+        "action": "deliver", "messageId": "m-b-3", "fromName": "x", "text": "m-b-3",
+        "envelope": "e", "origin": {"id": null, "service": "sender", "node": "peer"},
+        "inReplyTo": null
+    }));
+
+    let serving = Serving::from_owner_file_with_transport(
+        &setup.provider.config_file,
+        callback.transport.clone(),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while delivered_for("gateway@bus").len() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("valid peer subscription must drain without delay from expired peer");
+    assert_eq!(
+        delivered_for("gateway@bus"),
+        vec!["m-a-1", "m-a-2", "m-a-3", "m-a-4"]
+    );
+    assert_eq!(
+        delivered_for("peer-b@bus"),
+        vec!["m-b-1", "m-b-2"],
+        "expired peer subscription must wait for renewal"
+    );
+
+    // Renew peer-b's subscription and verify its queued delivery drains.
+    call_for(
+        &serving,
+        &token_b,
+        "events/subscribe",
+        json!({
+            "name": events::EVENT_NAME,
+            "arguments": {},
+            "delivery": {
+                "mode": "webhook",
+                "url": callback.url,
+                "secret": crate::events_test_support::secret(4)
+            },
+            "cursor": null
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while delivered_for("peer-b@bus").len() < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("renewed peer-b subscription should drain queued delivery");
+    assert_eq!(delivered_for("peer-b@bus"), vec!["m-b-1", "m-b-2", "m-b-3"]);
 }
