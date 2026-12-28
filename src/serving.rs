@@ -116,12 +116,40 @@ struct EventsConfiguration {
     #[serde(default)]
     webhook_allowed_hosts: Option<Vec<String>>,
     key_file: PathBuf,
-    grant_id: String,
+    #[serde(default)]
+    grant_id: Option<String>,
+    #[serde(default)]
+    grants: Vec<String>,
     #[serde(default)]
     custody_limits: crate::custody::Limits,
     dispatch_timeout_ms: u64,
     #[serde(default = "default_custody_capacity_log_interval_secs")]
     custody_capacity_log_interval_secs: u64,
+}
+
+impl EventsConfiguration {
+    fn grant_ids(&self) -> Result<Vec<String>, ConfigurationError> {
+        let mut ids = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in self.grant_id.iter().chain(self.grants.iter()) {
+            if id.is_empty() || !seen.insert(id.as_str()) {
+                return Err(ConfigurationError);
+            }
+            ids.push(id.clone());
+        }
+        if ids.is_empty() {
+            return Err(ConfigurationError);
+        }
+        Ok(ids)
+    }
+
+    fn single_grant_id(&self) -> Result<String, ConfigurationError> {
+        let mut ids = self.grant_ids()?;
+        if ids.len() != 1 {
+            return Err(ConfigurationError);
+        }
+        Ok(ids.pop().unwrap())
+    }
 }
 
 fn default_custody_capacity_log_interval_secs() -> u64 {
@@ -409,7 +437,7 @@ impl IntoResponse for TransportRefusal {
 struct App {
     dispatch_tasks: tokio::sync::Mutex<tokio::task::JoinSet<()>>,
     verifier: Arc<Verifier>,
-    events: Option<Arc<events::Events>>,
+    events: std::collections::BTreeMap<String, Arc<events::Events>>,
     event_workers: Vec<event_dispatch::Worker>,
     grant_store: PathBuf,
     request_timeout_ms: u64,
@@ -422,6 +450,18 @@ struct App {
     challenge: HeaderValue,
     messaging: Option<Messaging>,
     broker: Option<crate::broker::Config>,
+}
+
+impl App {
+    fn resolve_peer_events(
+        &self,
+        identity: &VerifiedIdentity,
+        grant: &Authorization,
+    ) -> Option<&Arc<events::Events>> {
+        self.events
+            .get(identity.service())
+            .filter(|events| events.selected_grant == grant.grant_id)
+    }
 }
 
 fn default_max_connections() -> usize {
@@ -542,14 +582,28 @@ impl Serving {
             }
         }
         let store = Store::open(&config.grant_store).map_err(|_| ConfigurationError)?;
-        store
-            .validate_cutover_selection(
-                config
-                    .events
-                    .as_ref()
-                    .map(|events| events.grant_id.as_str()),
-            )
-            .map_err(|_| ConfigurationError)?;
+        let event_grant_ids = config
+            .events
+            .as_ref()
+            .map(EventsConfiguration::grant_ids)
+            .transpose()?;
+        match event_grant_ids.as_deref() {
+            None => store
+                .validate_cutover_selection(None)
+                .map_err(|_| ConfigurationError)?,
+            Some([single]) => store
+                .validate_cutover_selection(Some(single.as_str()))
+                .map_err(|_| ConfigurationError)?,
+            Some(_) => {
+                if store
+                    .selected_cutover_grant()
+                    .map_err(|_| ConfigurationError)?
+                    .is_some()
+                {
+                    return Err(ConfigurationError.into());
+                }
+            }
+        }
         let verifier = configured_verifier(&mut config, &store)?;
         let resource = verifier.resource().to_owned();
         let issuers = verifier.issuers();
@@ -569,8 +623,8 @@ impl Serving {
             HeaderValue::from_str(&format!("Bearer resource_metadata=\"{metadata_url}\""))
                 .map_err(|_| ConfigurationError)?;
         let events = if let Some(configuration) = &config.events {
+            let grant_ids = event_grant_ids.as_ref().ok_or(ConfigurationError)?;
             if config.messaging.is_none()
-                || configuration.grant_id.is_empty()
                 || configuration.custody_capacity_log_interval_secs == 0
                 || configuration.dispatch_timeout_ms > 60_000
                 || configuration.dispatch_timeout_ms
@@ -586,7 +640,6 @@ impl Serving {
                 .custody_limits
                 .validate()
                 .map_err(|_| ConfigurationError)?;
-            validate_events_profile(&store, &verifier, &configuration.grant_id)?;
             let key = crate::event_store::EventKey::load(&configuration.key_file)
                 .map_err(|_| ConfigurationError)?;
             store
@@ -595,19 +648,32 @@ impl Serving {
             if configuration.webhook_allowed_hosts.is_none() {
                 tracing::warn!(target:"gateway_events",class="configuration",reason="callback_hosts_unrestricted","Events webhook host allowlist is unset; callback hosts are unrestricted");
             }
-            Some(Arc::new(
-                events::Events::with_transport(
-                    config.grant_store.clone(),
-                    key,
-                    verifier.clone(),
-                    configuration.grant_id.clone(),
-                    transport,
-                )
-                .with_allowed_hosts(configuration.webhook_allowed_hosts.clone())
-                .map_err(|_| ConfigurationError)?,
-            ))
+            let mut by_service = std::collections::BTreeMap::new();
+            for gid in grant_ids {
+                let binding = events_profile_binding(&store, &verifier, gid)?;
+                crate::authorization_server::validate_events_authority(&store.connection, &binding)
+                    .map_err(|_| ConfigurationError)?;
+                if grant_ids.len() == 1 {
+                    validate_events_profile(&store, &verifier, gid)?;
+                }
+                let ev = Arc::new(
+                    events::Events::with_transport(
+                        config.grant_store.clone(),
+                        key.clone(),
+                        verifier.clone(),
+                        gid.clone(),
+                        transport.clone(),
+                    )
+                    .with_allowed_hosts(configuration.webhook_allowed_hosts.clone())
+                    .map_err(|_| ConfigurationError)?,
+                );
+                if by_service.insert(binding.service, ev).is_some() {
+                    return Err(ConfigurationError.into());
+                }
+            }
+            by_service
         } else {
-            None
+            std::collections::BTreeMap::new()
         };
         let mut event_workers = Vec::new();
         let mut attachment_metadata_for_diagnostic = None;
@@ -626,6 +692,12 @@ impl Serving {
                     if !seen_services.insert(cfg.service.as_str()) {
                         return Err(ConfigurationError.into());
                     }
+                }
+                if events
+                    .keys()
+                    .any(|service| !seen_services.contains(service.as_str()))
+                {
+                    return Err(ConfigurationError.into());
                 }
             }
             store
@@ -685,7 +757,8 @@ impl Serving {
                 {
                     return Err(StartupError::RequestBudget);
                 }
-                if let (Some(events), Some(configuration)) = (&events, &config.events) {
+                let peer_events = events.get(&xmsg.service);
+                if let (Some(events), Some(configuration)) = (peer_events, &config.events) {
                     event_workers.push(event_dispatch::Worker::start(
                         events.clone(),
                         registered.node().ok_or(ConfigurationError)?.to_owned(),
@@ -693,16 +766,18 @@ impl Serving {
                         Duration::from_millis(configuration.dispatch_timeout_ms),
                     ));
                 }
-                let ingress = config
-                    .events
-                    .as_ref()
-                    .map(|configuration| session::Ingress {
-                        grant_id: configuration.grant_id.clone(),
-                        limits: configuration.custody_limits.clone(),
-                        capacity_log_interval: Duration::from_secs(
-                            configuration.custody_capacity_log_interval_secs,
-                        ),
-                    });
+                let ingress = peer_events.and_then(|peer_events| {
+                    config
+                        .events
+                        .as_ref()
+                        .map(|configuration| session::Ingress {
+                            grant_id: peer_events.selected_grant.clone(),
+                            limits: configuration.custody_limits.clone(),
+                            capacity_log_interval: Duration::from_secs(
+                                configuration.custody_capacity_log_interval_secs,
+                            ),
+                        })
+                });
                 let service_name = xmsg.service.clone();
                 let peer_store =
                     Store::open(&config.grant_store).map_err(|_| ConfigurationError)?;
@@ -1283,10 +1358,8 @@ fn tools(app: &App, identity: &VerifiedIdentity, policy: &Policy, grant: &Author
                 .and_then(|snapshot| snapshot.endpoint.max_attachment_bytes());
             inline_attachments_schema(cap, app.max_request_body_bytes)
         });
-        let custody_selected = app
-            .events
-            .as_ref()
-            .is_none_or(|events| events.selected_grant == grant.grant_id);
+        let custody_selected =
+            app.events.is_empty() || app.resolve_peer_events(identity, grant).is_some();
         for (name, description, properties, required) in [
             (
                 "xmsg_inbox",
@@ -1347,11 +1420,7 @@ fn tools(app: &App, identity: &VerifiedIdentity, policy: &Policy, grant: &Author
                 "securitySchemes":[{"type":"oauth2","scopes":scopes}]}));
         }
     }
-    if app
-        .events
-        .as_ref()
-        .is_some_and(|events| events.selected_grant == grant.grant_id)
-    {
+    if app.resolve_peer_events(identity, grant).is_some() {
         for (name,argument,description,read_only) in [
             ("xmsg_ack","message_id","Record durable acceptance of responsibility for an owned message. This is not completion; use a durable drainer or deduplication with idempotent effects.",false),
             ("xmsg_message_status","request_id","Read owned send/reply outcomes without retrying or submitting.",true),
@@ -1374,7 +1443,11 @@ fn broker_permitted(
     policy: &Policy,
     grant: &Authorization,
 ) -> bool {
-    match (&app.broker, &app.events, &app.messaging) {
+    match (
+        &app.broker,
+        app.resolve_peer_events(identity, grant),
+        &app.messaging,
+    ) {
         (Some(config), Some(events), Some(_)) => config.permitted(
             policy,
             grant,
@@ -1395,7 +1468,6 @@ async fn lookup_broker(
 ) -> Result<Option<Value>, outbound::Error> {
     tokio::task::spawn_blocking(move || {
         let mut store = Store::open_for_dispatch(&app.grant_store)?;
-        let events = app.events.as_ref().ok_or(outbound::Error::Configuration)?;
         let config = app.broker.as_ref().ok_or(outbound::Error::Configuration)?;
         let messaging = app
             .messaging
@@ -1404,6 +1476,9 @@ async fn lookup_broker(
         outbound::require_current(&context, &store)?;
         let identity = context.identity();
         let authority = context.authority();
+        let events = app
+            .resolve_peer_events(identity, authority)
+            .ok_or(outbound::Error::Configuration)?;
         let policy = match identity.admitted_policy() {
             Some(policy) => policy.clone(),
             None => store.outbound_policy(&authority.grant_id)?,
@@ -1477,7 +1552,7 @@ async fn broker_call(
         let mut confirmed_submission = false;
         let result=async {
             let messaging=task_app.messaging.as_ref().ok_or(outbound::Error::Configuration)?;
-            let events=task_app.events.as_ref().ok_or(outbound::Error::Configuration)?;
+            let events=task_app.resolve_peer_events(context.identity(),context.authority()).ok_or(outbound::Error::Configuration)?;
             let request_id=request.request_id.as_str().to_owned();
             let result=outbound::dispatch_selected(&mut store,&snapshot.endpoint,&task_app.verifier,&context,&snapshot.bus,&outbound::Request::Send(request),&messaging.limits,&events.selected_grant).await?;
             let (state,receipt)=match result {
@@ -1881,7 +1956,7 @@ async fn mcp_request(
         "initialize" => match serde_json::from_value::<Initialize>(rpc.params) {
             Ok(init) => {
                 json!({"protocolVersion": if VERSIONS.contains(&init.protocol_version.as_str()) { init.protocol_version.as_str() } else { VERSIONS[2] },
-                "capabilities": if app.events.as_ref().is_some_and(|events| events.selected_grant == grant.grant_id) { json!({"tools":{},"events":{}}) } else { json!({"tools":{}}) },"serverInfo":{"name":"xmsg-mcp-gateway","version":env!("CARGO_PKG_VERSION")}})
+                "capabilities": if app.resolve_peer_events(&identity, &grant).is_some() { json!({"tools":{},"events":{}}) } else { json!({"tools":{}}) },"serverInfo":{"name":"xmsg-mcp-gateway","version":env!("CARGO_PKG_VERSION")}})
             }
             Err(_) => return rpc_error(&id, -32602, "Invalid params"),
         },
@@ -1928,13 +2003,9 @@ async fn mcp_request(
                 .await;
             }
             if matches!(call.name.as_str(), "xmsg_ack" | "xmsg_message_status") {
-                let Some(events) = &app.events else {
+                if app.events.is_empty() {
                     diagnostic::emit(operation, "pre_effect_unavailable", "tool_unavailable");
                     return rpc_error(&id, -32004, "Tool not yet available");
-                };
-                if grant.grant_id != events.selected_grant {
-                    diagnostic::emit(operation, "denied", "policy");
-                    return StatusCode::FORBIDDEN.into_response();
                 }
                 let Some(messaging) = &app.messaging else {
                     diagnostic::emit(operation, "pre_effect_unavailable", "messaging_unavailable");
@@ -1942,6 +2013,10 @@ async fn mcp_request(
                 };
                 let Some(peer_session) = messaging.resolve_peer_session(&identity) else {
                     diagnostic::emit(operation, "denied", "unmapped_peer");
+                    return StatusCode::FORBIDDEN.into_response();
+                };
+                let Some(events) = app.resolve_peer_events(&identity, &grant) else {
+                    diagnostic::emit(operation, "denied", "policy");
                     return StatusCode::FORBIDDEN.into_response();
                 };
                 let (bus, mailbox) = peer_session.session.custody_scope();
@@ -2069,11 +2144,7 @@ async fn mcp_request(
                 if !peer_session.attachments_enabled {
                     return rpc_error(&id, -32004, "Tool not yet available");
                 }
-                if app
-                    .events
-                    .as_ref()
-                    .is_some_and(|events| events.selected_grant != grant.grant_id)
-                {
+                if !app.events.is_empty() && app.resolve_peer_events(&identity, &grant).is_none() {
                     return StatusCode::FORBIDDEN.into_response();
                 }
                 let arguments =
@@ -2122,11 +2193,7 @@ async fn mcp_request(
             if matches!(call.name.as_str(), "xmsg_inbox" | "xmsg_read_message")
                 && app.messaging.is_some()
             {
-                if app
-                    .events
-                    .as_ref()
-                    .is_some_and(|events| events.selected_grant != grant.grant_id)
-                {
+                if !app.events.is_empty() && app.resolve_peer_events(&identity, &grant).is_none() {
                     return StatusCode::FORBIDDEN.into_response();
                 }
                 let Some(messaging) = &app.messaging else {
@@ -2272,11 +2339,7 @@ async fn mcp_request(
                     return StatusCode::FORBIDDEN.into_response();
                 };
                 data["messaging_status"] = peer_session.session.status();
-                if let Some(events) = app
-                    .events
-                    .as_ref()
-                    .filter(|events| events.selected_grant == grant.grant_id)
-                {
+                if let Some(events) = app.resolve_peer_events(&identity, &grant) {
                     let (bus, mailbox) = peer_session.session.custody_scope();
                     match events.health(&identity, bus, mailbox, &messaging.custody_limits) {
                         Ok(summary) => data["events_status"] = summary,
@@ -2300,16 +2363,16 @@ async fn mcp_request(
                 id: id.clone(),
                 operation: None,
             });
-            let Some(events) = &app.events else {
+            if app.events.is_empty() {
                 return rpc_error(&id, -32004, "Events not yet available");
-            };
-            if grant.grant_id != events.selected_grant {
-                return StatusCode::FORBIDDEN.into_response();
             }
             let Some(messaging) = &app.messaging else {
                 return tool_unavailable(&id, false);
             };
             let Some(peer_session) = messaging.resolve_peer_session(&identity) else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            let Some(events) = app.resolve_peer_events(&identity, &grant) else {
                 return StatusCode::FORBIDDEN.into_response();
             };
             let (bus, mailbox) = peer_session.session.custody_scope();
@@ -2479,13 +2542,14 @@ pub fn owner_events(config_file: &Path) -> Result<events::Events, StartupError> 
     let store = Store::open(&config.grant_store).map_err(|_| ConfigurationError)?;
     let verifier = configured_verifier(&mut config, &store)?;
     let events = config.events.ok_or(ConfigurationError)?;
-    validate_events_profile(&store, &verifier, &events.grant_id)?;
+    let grant_id = events.single_grant_id()?;
+    validate_events_profile(&store, &verifier, &grant_id)?;
     let key =
         crate::event_store::EventKey::load(&events.key_file).map_err(|_| ConfigurationError)?;
     store
         .require_events_ready(&key)
         .map_err(|_| ConfigurationError)?;
-    events::Events::new(config.grant_store, key, verifier, events.grant_id)
+    events::Events::new(config.grant_store, key, verifier, grant_id)
         .with_allowed_hosts(events.webhook_allowed_hosts)
         .map_err(|_| ConfigurationError.into())
 }
@@ -2500,13 +2564,14 @@ pub fn cutover_events(
 ) -> Result<crate::authorization_server::Cutover, StartupError> {
     let mut config = load_configuration(config_file)?;
     let events = config.events.take().ok_or(ConfigurationError)?;
+    let grant_id = events.single_grant_id()?;
     events
         .custody_limits
         .validate()
         .map_err(|_| ConfigurationError)?;
     let mut store = Store::open(&config.grant_store).map_err(|_| ConfigurationError)?;
     let verifier = configured_verifier(&mut config, &store)?;
-    let binding = events_profile_binding(&store, &verifier, &events.grant_id)?;
+    let binding = events_profile_binding(&store, &verifier, &grant_id)?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| ConfigurationError)?
@@ -2519,7 +2584,7 @@ pub fn cutover_events(
             reason,
             abandon,
             at: now,
-            selected: &events.grant_id,
+            selected: &grant_id,
             binding: &binding,
             limits: &events.custody_limits,
         })

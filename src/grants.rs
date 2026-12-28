@@ -474,6 +474,16 @@ impl Store {
         })
     }
 
+    pub(crate) fn grant_enabled(&self, id: &str) -> Result<bool, Error> {
+        let enabled: Option<i64> = self
+            .connection
+            .query_row("SELECT enabled FROM grants WHERE id = ?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        Ok(enabled == Some(1))
+    }
+
     pub fn set_enabled(&mut self, id: &str, revision: i64, enabled: bool) -> Result<i64, Error> {
         let service: String = self
             .connection

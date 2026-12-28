@@ -324,30 +324,32 @@ impl Session {
                             };
                             match Store::open_for_dispatch(&file) {
                                 Ok(mut custody_store) => {
-                                    let received = tokio::select! {
-                                        result = custody::receive_one(
-                                            &mut custody_store,
-                                            &mut current,
-                                            &scope,
-                                            &ingress.limits,
-                                            SystemTime::now(),
-                                        ) => result,
-                                        _ = owner_stop.notified() => return,
-                                    };
-                                    match received {
-                                        Ok(Some(custody::Acceptance::Deferred { reason, capacity })) => {
-                                            warn_custody_deferred(&reason, &capacity);
-                                        },
-                                        Ok(Some(_)) => continue,
-                                        Ok(None) => {},
-                                        Err(custody::Error::Transport(error)) => {
-                                            publish.send_replace(State::Unavailable(Arc::new(
-                                                Error::Registration(error),
-                                            )));
-                                            break;
-                                        }
-                                        Err(_) => {
-                                            tracing::warn!(target: "gateway_custody", "custody unavailable; no acceptance acknowledgement claimed");
+                                    if custody_store.grant_enabled(&ingress.grant_id).unwrap_or(false) {
+                                        let received = tokio::select! {
+                                            result = custody::receive_one(
+                                                &mut custody_store,
+                                                &mut current,
+                                                &scope,
+                                                &ingress.limits,
+                                                SystemTime::now(),
+                                            ) => result,
+                                            _ = owner_stop.notified() => return,
+                                        };
+                                        match received {
+                                            Ok(Some(custody::Acceptance::Deferred { reason, capacity })) => {
+                                                warn_custody_deferred(&reason, &capacity);
+                                            },
+                                            Ok(Some(_)) => continue,
+                                            Ok(None) => {},
+                                            Err(custody::Error::Transport(error)) => {
+                                                publish.send_replace(State::Unavailable(Arc::new(
+                                                    Error::Registration(error),
+                                                )));
+                                                break;
+                                            }
+                                            Err(_) => {
+                                                tracing::warn!(target: "gateway_custody", "custody unavailable; no acceptance acknowledgement claimed");
+                                            }
                                         }
                                     }
                                 }

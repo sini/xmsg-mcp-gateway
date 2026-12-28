@@ -737,7 +737,7 @@ async fn production_custody_limits_start_with_retired_default_and_second_profile
         .lock()
         .unwrap()
         .insert(token.clone(), claims);
-    let events = serving.state.events.as_ref().unwrap();
+    let events = serving.state.events.values().next().unwrap();
     let other_identity = events.verifier.verify(&token).await.unwrap();
     assert!(matches!(
         events.health(

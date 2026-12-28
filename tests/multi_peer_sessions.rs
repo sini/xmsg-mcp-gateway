@@ -429,7 +429,7 @@ async fn unmapped_principal_is_refused_before_any_read_or_effect() {
     fixture.config["verifier_profiles"] = json!([profile_a, profile_unmapped]);
     fixture.config["request_timeout_ms"] = json!(60000);
     fixture.config["events"] = json!({
-        "grant_id": "unmapped-grant",
+        "grant_id": "grant",
         "key_file": key_file,
         "dispatch_timeout_ms": 13000
     });

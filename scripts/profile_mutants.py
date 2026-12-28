@@ -308,8 +308,8 @@ CASES = [
         (
             Edit(
                 "src/serving.rs",
-                ".is_some_and(|events| events.selected_grant != grant.grant_id)",
-                ".is_some_and(|_events| false)",
+                "!app.events.is_empty() && app.resolve_peer_events(&identity, &grant).is_none()",
+                "false",
                 'if matches!(call.name.as_str(), "xmsg_inbox" | "xmsg_read_message")',
                 'if call.name == "xmsg_list"',
             ),
