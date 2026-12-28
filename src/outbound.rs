@@ -841,6 +841,31 @@ pub enum Outcome {
     Confirmed(Receipt),
 }
 
+fn reservation_usage(
+    conn: &rusqlite::Connection,
+    attachments_ready: bool,
+    sender: Option<&str>,
+) -> Result<(i64, i64), Error> {
+    let attachment_bytes = if attachments_ready {
+        "+length(CAST(attachments AS BLOB))"
+    } else {
+        ""
+    };
+    let filter = if sender.is_some() {
+        " WHERE sender = ?1"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(length(CAST(framed_text AS BLOB)){attachment_bytes}),0) FROM outbound_reservations{filter}"
+    );
+    match sender {
+        Some(sender) => conn.query_row(&sql, [sender], |r| Ok((r.get(0)?, r.get(1)?))),
+        None => conn.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?))),
+    }
+    .map_err(Into::into)
+}
+
 pub(crate) fn check_peer_capacity(
     store: &Store,
     sender: &str,
@@ -852,14 +877,7 @@ pub(crate) fn check_peer_capacity(
         return Ok(());
     }
     let attachments_ready = crate::attachment_store::ready(&store.connection)?;
-    let size_sql = if attachments_ready {
-        "SELECT COUNT(*), COALESCE(SUM(length(CAST(framed_text AS BLOB))+length(CAST(attachments AS BLOB))),0) FROM outbound_reservations WHERE sender = ?1"
-    } else {
-        "SELECT COUNT(*), COALESCE(SUM(length(CAST(framed_text AS BLOB))),0) FROM outbound_reservations WHERE sender = ?1"
-    };
-    let (count, bytes): (i64, i64) = store
-        .connection
-        .query_row(size_sql, [sender], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (count, bytes) = reservation_usage(&store.connection, attachments_ready, Some(sender))?;
     if max_reservations.is_some_and(|cap| count >= cap)
         || max_retained_bytes.is_some_and(|cap| {
             bytes.saturating_add(i64::try_from(prospective_bytes).unwrap_or(i64::MAX)) > cap
@@ -2012,13 +2030,7 @@ async fn submit(
             let tx = store
                 .connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let size_sql = if attachments_ready {
-                "SELECT COUNT(*), COALESCE(SUM(length(CAST(framed_text AS BLOB))+length(CAST(attachments AS BLOB))),0) FROM outbound_reservations"
-            } else {
-                "SELECT COUNT(*), COALESCE(SUM(length(CAST(framed_text AS BLOB))),0) FROM outbound_reservations"
-            };
-            let (count, bytes): (i64, i64) =
-                tx.query_row(size_sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let (count, bytes) = reservation_usage(&tx, attachments_ready, None)?;
             let retained_size = framed_text.len().saturating_add(if attachments_ready {
                 refs_json.len()
             } else {
