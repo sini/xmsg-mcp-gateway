@@ -145,7 +145,7 @@
         "^g5-events RED 35-callback-redirect-chain-red:",
         "^g5-events GREEN 35-callback-redirect-chain-restored$"
       ],
-      "script_sha256": "43cc07afdb49d9bf134b6fdcddafb12e0ba3d79f5114b95a16cbeb449ee9262d"
+      "script_sha256": "bdfa1d27fdae3cc8efec008bf9d3b553c3727df20394d404d950d84382c8bfa1"
     },
     {
       "id": "retirement",

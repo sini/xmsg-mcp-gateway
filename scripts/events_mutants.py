@@ -582,7 +582,10 @@ def execute(tree, executable, env, label, *, name=None, marker=None, red=False):
     if name is not None:
         args += ["--exact", name]
     invocation_evidence(args)
-    result = run(args, cwd=tree, env=env, label=label)
+    # The tests sync SQLite thousands of times, so a slow disk alone could exceed the budget.
+    memory = "/dev/shm" if os.access("/dev/shm", os.W_OK) else None
+    with tempfile.TemporaryDirectory(prefix="gateway-tests-", dir=memory) as scratch:
+        result = run(args, cwd=tree, env={**env, "TMPDIR": scratch}, label=label)
     output = result["stdout"] + result["stderr"]
     (EVIDENCE / f"{label}.log").write_text(output)
     summaries = re.findall(
