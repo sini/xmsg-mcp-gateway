@@ -131,7 +131,10 @@ fn default_custody_capacity_log_interval_secs() -> u64 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MessagingConfiguration {
-    xmsg: XmsgConfig,
+    #[serde(default)]
+    xmsg: Option<XmsgConfig>,
+    #[serde(default)]
+    peers: Vec<XmsgConfig>,
     #[serde(default)]
     context_mask: Vec<outbound::ContextField>,
     manifest: DeploymentManifest,
@@ -152,12 +155,33 @@ fn present_messaging<'de, D: serde::Deserializer<'de>>(
     MessagingConfiguration::deserialize(deserializer).map(Some)
 }
 
+pub(crate) struct PeerSession {
+    pub(crate) session: session::Session,
+    pub(crate) attachments_enabled: bool,
+}
+
 struct Messaging {
-    session: session::Session,
+    sessions: std::collections::BTreeMap<String, PeerSession>,
     custody_limits: crate::custody::Limits,
     context_mask: Vec<outbound::ContextField>,
     limits: outbound::Limits,
     attachments_enabled: bool,
+}
+
+impl Messaging {
+    fn resolve_peer_session(&self, identity: &VerifiedIdentity) -> Option<&PeerSession> {
+        self.sessions.get(identity.service())
+    }
+
+    #[cfg(test)]
+    fn first_session(&self) -> &session::Session {
+        &self
+            .sessions
+            .values()
+            .next()
+            .expect("at least one peer session")
+            .session
+    }
 }
 
 #[derive(Deserialize)]
@@ -386,7 +410,7 @@ struct App {
     dispatch_tasks: tokio::sync::Mutex<tokio::task::JoinSet<()>>,
     verifier: Arc<Verifier>,
     events: Option<Arc<events::Events>>,
-    event_worker: Option<event_dispatch::Worker>,
+    event_workers: Vec<event_dispatch::Worker>,
     grant_store: PathBuf,
     request_timeout_ms: u64,
     max_request_body_bytes: usize,
@@ -585,9 +609,25 @@ impl Serving {
         } else {
             None
         };
-        let mut event_worker = None;
+        let mut event_workers = Vec::new();
         let mut attachment_metadata_for_diagnostic = None;
         let messaging = if let Some(messaging) = config.messaging {
+            let mut xmsg_configs = Vec::new();
+            if let Some(xmsg) = messaging.xmsg {
+                xmsg_configs.push(xmsg);
+            }
+            xmsg_configs.extend(messaging.peers);
+            if xmsg_configs.is_empty() {
+                return Err(ConfigurationError.into());
+            }
+            {
+                let mut seen_services = std::collections::HashSet::new();
+                for cfg in &xmsg_configs {
+                    if !seen_services.insert(cfg.service.as_str()) {
+                        return Err(ConfigurationError.into());
+                    }
+                }
+            }
             store
                 .require_outbound_ready()
                 .map_err(StartupError::Store)?;
@@ -621,59 +661,72 @@ impl Serving {
             let attachment_metadata = store
                 .attachments_migrated()
                 .map_err(|_| ConfigurationError)?;
-            // Registration rejects zero before capability negotiation.
-            if attachment_metadata && messaging.xmsg.operation_timeout_ms == 0 {
-                return Err(StartupError::AttachmentTimeout);
+            let mut sessions = std::collections::BTreeMap::new();
+            let mut any_attachments_enabled = false;
+            for xmsg in xmsg_configs {
+                // Registration rejects zero before capability negotiation.
+                if attachment_metadata && xmsg.operation_timeout_ms == 0 {
+                    return Err(StartupError::AttachmentTimeout);
+                }
+                let registered = register_for_startup(&xmsg, &messaging.manifest, &store).await?;
+                let peer_attachments_enabled =
+                    attachment_metadata && registered.max_attachment_bytes().is_some();
+                if peer_attachments_enabled && xmsg.operation_timeout_ms <= 11_000 {
+                    return Err(StartupError::AttachmentTimeout);
+                }
+                if peer_attachments_enabled
+                    && config.request_timeout_ms
+                        < verification_timeout_ms
+                            .saturating_add(
+                                u64::try_from(store_wait_ms)
+                                    .map_err(|_| StartupError::RequestBudget)?,
+                            )
+                            .saturating_add(xmsg.operation_timeout_ms)
+                {
+                    return Err(StartupError::RequestBudget);
+                }
+                if let (Some(events), Some(configuration)) = (&events, &config.events) {
+                    event_workers.push(event_dispatch::Worker::start(
+                        events.clone(),
+                        registered.node().ok_or(ConfigurationError)?.to_owned(),
+                        registered.address().ok_or(ConfigurationError)?.to_owned(),
+                        Duration::from_millis(configuration.dispatch_timeout_ms),
+                    ));
+                }
+                let ingress = config
+                    .events
+                    .as_ref()
+                    .map(|configuration| session::Ingress {
+                        grant_id: configuration.grant_id.clone(),
+                        limits: configuration.custody_limits.clone(),
+                        capacity_log_interval: Duration::from_secs(
+                            configuration.custody_capacity_log_interval_secs,
+                        ),
+                    });
+                let service_name = xmsg.service.clone();
+                let peer_store =
+                    Store::open(&config.grant_store).map_err(|_| ConfigurationError)?;
+                let session = session::Session::start(
+                    xmsg,
+                    messaging.manifest.clone(),
+                    registered,
+                    config.grant_store.clone(),
+                    peer_store,
+                    ingress,
+                )
+                .await?;
+                any_attachments_enabled |= peer_attachments_enabled;
+                sessions.insert(
+                    service_name,
+                    PeerSession {
+                        session,
+                        attachments_enabled: peer_attachments_enabled,
+                    },
+                );
             }
-            let registered =
-                register_for_startup(&messaging.xmsg, &messaging.manifest, &store).await?;
-            let attachments_enabled =
-                attachment_metadata && registered.max_attachment_bytes().is_some();
-            if attachments_enabled && messaging.xmsg.operation_timeout_ms <= 11_000 {
-                return Err(StartupError::AttachmentTimeout);
-            }
-            if attachments_enabled
-                && config.request_timeout_ms
-                    < verification_timeout_ms
-                        .saturating_add(
-                            u64::try_from(store_wait_ms)
-                                .map_err(|_| StartupError::RequestBudget)?,
-                        )
-                        .saturating_add(messaging.xmsg.operation_timeout_ms)
-            {
-                return Err(StartupError::RequestBudget);
-            }
-
-            if let (Some(events), Some(configuration)) = (&events, &config.events) {
-                event_worker = Some(event_dispatch::Worker::start(
-                    events.clone(),
-                    registered.node().ok_or(ConfigurationError)?.to_owned(),
-                    registered.address().ok_or(ConfigurationError)?.to_owned(),
-                    Duration::from_millis(configuration.dispatch_timeout_ms),
-                ));
-            }
-            let ingress = config
-                .events
-                .as_ref()
-                .map(|configuration| session::Ingress {
-                    grant_id: configuration.grant_id.clone(),
-                    limits: configuration.custody_limits.clone(),
-                    capacity_log_interval: Duration::from_secs(
-                        configuration.custody_capacity_log_interval_secs,
-                    ),
-                });
-            let session = session::Session::start(
-                messaging.xmsg,
-                messaging.manifest,
-                registered,
-                config.grant_store.clone(),
-                store,
-                ingress,
-            )
-            .await?;
             attachment_metadata_for_diagnostic = Some(attachment_metadata);
             Some(Messaging {
-                session,
+                sessions,
                 custody_limits: config
                     .events
                     .as_ref()
@@ -681,7 +734,7 @@ impl Serving {
                     .unwrap_or_default(),
                 context_mask: messaging.context_mask,
                 limits,
-                attachments_enabled,
+                attachments_enabled: any_attachments_enabled,
             })
         } else {
             None
@@ -690,7 +743,7 @@ impl Serving {
             dispatch_tasks: tokio::sync::Mutex::new(tokio::task::JoinSet::new()),
             verifier,
             events,
-            event_worker,
+            event_workers,
             grant_store: config.grant_store,
             allowed_hosts: config.allowed_hosts,
             allowed_origins: config.allowed_origins,
@@ -837,15 +890,16 @@ impl Serving {
             let mut tasks = self.state.dispatch_tasks.lock().await;
             while tasks.join_next().await.is_some() {}
         }
-        if let Some(worker) = &self.state.event_worker {
+        for worker in &self.state.event_workers {
             worker.shutdown().await;
         }
         if let Some(messaging) = &self.state.messaging {
-            messaging
-                .session
-                .shutdown()
-                .await
-                .map_err(std::io::Error::other)?;
+            for peer in messaging.sessions.values() {
+                peer.session
+                    .shutdown()
+                    .await
+                    .map_err(std::io::Error::other)?;
+            }
         }
         result
     }
@@ -1220,16 +1274,12 @@ fn tools(app: &App, identity: &VerifiedIdentity, policy: &Policy, grant: &Author
         "annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false},
         "securitySchemes":[{"type":"oauth2","scopes":scopes}]}),
     ];
-    if app.messaging.is_some() {
-        let files_enabled = app
-            .messaging
-            .as_ref()
-            .is_some_and(|messaging| messaging.attachments_enabled);
+    if let Some(messaging) = &app.messaging {
+        let peer_session = messaging.resolve_peer_session(identity);
+        let files_enabled = peer_session.is_some_and(|peer| peer.attachments_enabled);
         let attachment_schema = files_enabled.then(|| {
-            let cap = app
-                .messaging
-                .as_ref()
-                .and_then(|messaging| messaging.session.snapshot().ok())
+            let cap = peer_session
+                .and_then(|peer| peer.session.snapshot().ok())
                 .and_then(|snapshot| snapshot.endpoint.max_attachment_bytes());
             inline_attachments_schema(cap, app.max_request_body_bytes)
         });
@@ -1405,7 +1455,11 @@ async fn broker_call(
         diagnostic::emit(operation, "pre_effect_unavailable", "messaging_unavailable");
         return tool_unavailable(&id, true);
     };
-    let snapshot = match messaging.session.snapshot() {
+    let Some(peer_session) = messaging.resolve_peer_session(context.identity()) else {
+        diagnostic::emit(operation, "denied", "unmapped_peer");
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let snapshot = match peer_session.session.snapshot() {
         Ok(s) => s,
         Err(error) => {
             diagnostic::emit(
@@ -1520,7 +1574,11 @@ async fn messaging_call(
         diagnostic::emit(operation, "pre_effect_unavailable", "messaging_unavailable");
         return tool_unavailable(&id, true);
     };
-    let snapshot = match messaging.session.snapshot() {
+    let Some(peer_session) = messaging.resolve_peer_session(context.identity()) else {
+        diagnostic::emit(operation, "denied", "unmapped_peer");
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let snapshot = match peer_session.session.snapshot() {
         Ok(snapshot) => snapshot,
         Err(error) => {
             diagnostic::emit(
@@ -1882,7 +1940,11 @@ async fn mcp_request(
                     diagnostic::emit(operation, "pre_effect_unavailable", "messaging_unavailable");
                     return tool_unavailable(&id, false);
                 };
-                let (bus, mailbox) = messaging.session.custody_scope();
+                let Some(peer_session) = messaging.resolve_peer_session(&identity) else {
+                    diagnostic::emit(operation, "denied", "unmapped_peer");
+                    return StatusCode::FORBIDDEN.into_response();
+                };
+                let (bus, mailbox) = peer_session.session.custody_scope();
                 let (bus, mailbox) = (bus.to_owned(), mailbox.to_owned());
                 let request = if call.name == "xmsg_ack" {
                     serde_json::from_value::<recovery::AckArguments>(call.arguments)
@@ -1997,10 +2059,16 @@ async fn mcp_request(
                 };
             }
             if call.name == "xmsg_read_attachment" {
-                let Some(messaging) = app.messaging.as_ref().filter(|m| m.attachments_enabled)
-                else {
+                let Some(messaging) = app.messaging.as_ref() else {
                     return rpc_error(&id, -32004, "Tool not yet available");
                 };
+                let Some(peer_session) = messaging.resolve_peer_session(&identity) else {
+                    diagnostic::emit(operation, "denied", "unmapped_peer");
+                    return StatusCode::FORBIDDEN.into_response();
+                };
+                if !peer_session.attachments_enabled {
+                    return rpc_error(&id, -32004, "Tool not yet available");
+                }
                 if app
                     .events
                     .as_ref()
@@ -2013,7 +2081,7 @@ async fn mcp_request(
                         Ok(args) if args.validate() => args,
                         _ => return invalid_dispatch(operation, &id, "Invalid params"),
                     };
-                let snapshot = match messaging.session.snapshot() {
+                let snapshot = match peer_session.session.snapshot() {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
                         diagnostic::emit(
@@ -2024,7 +2092,7 @@ async fn mcp_request(
                         return tool_unavailable(&id, false);
                     }
                 };
-                let (bus, mailbox) = messaging.session.custody_scope();
+                let (bus, mailbox) = peer_session.session.custody_scope();
                 let result =
                     attachments::read(store, &context, &snapshot.endpoint, bus, mailbox, arguments)
                         .await;
@@ -2061,6 +2129,14 @@ async fn mcp_request(
                 {
                     return StatusCode::FORBIDDEN.into_response();
                 }
+                let Some(messaging) = &app.messaging else {
+                    diagnostic::emit(operation, "pre_effect_unavailable", "messaging_unavailable");
+                    return tool_unavailable(&id, false);
+                };
+                let Some(peer_session) = messaging.resolve_peer_session(&identity) else {
+                    diagnostic::emit(operation, "denied", "unmapped_peer");
+                    return StatusCode::FORBIDDEN.into_response();
+                };
                 let request = match call.name.as_str() {
                     "xmsg_inbox" => serde_json::from_value::<reads::InboxArguments>(call.arguments)
                         .map(reads::Request::Inbox),
@@ -2071,11 +2147,7 @@ async fn mcp_request(
                     Ok(request) => request,
                     Err(_) => return invalid_dispatch(operation, &id, "Invalid params"),
                 };
-                let Some(messaging) = &app.messaging else {
-                    diagnostic::emit(operation, "pre_effect_unavailable", "messaging_unavailable");
-                    return tool_unavailable(&id, false);
-                };
-                let (bus, mailbox) = messaging.session.custody_scope();
+                let (bus, mailbox) = peer_session.session.custody_scope();
                 let (bus, mailbox) = (bus.to_owned(), mailbox.to_owned());
                 let result = tokio::task::spawn_blocking(move || {
                     reads::dispatch(store, &identity, &bus, &mailbox, request)
@@ -2114,7 +2186,11 @@ async fn mcp_request(
                     diagnostic::emit(operation, "pre_effect_unavailable", "messaging_unavailable");
                     return tool_unavailable(&id, false);
                 };
-                let snapshot = match messaging.session.snapshot() {
+                let Some(peer_session) = messaging.resolve_peer_session(&identity) else {
+                    diagnostic::emit(operation, "denied", "unmapped_peer");
+                    return StatusCode::FORBIDDEN.into_response();
+                };
+                let snapshot = match peer_session.session.snapshot() {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
                         diagnostic::emit(
@@ -2191,13 +2267,17 @@ async fn mcp_request(
             let mut data = json!({"service":identity.service(),"subject":identity.subject(),"issuer":identity.issuer(),
                 "resource":identity.resource(),"hosted_client":identity.hosted_client(),"grant_revision":grant.revision});
             if let Some(messaging) = &app.messaging {
-                data["messaging_status"] = messaging.session.status();
+                let Some(peer_session) = messaging.resolve_peer_session(&identity) else {
+                    diagnostic::emit(operation, "denied", "unmapped_peer");
+                    return StatusCode::FORBIDDEN.into_response();
+                };
+                data["messaging_status"] = peer_session.session.status();
                 if let Some(events) = app
                     .events
                     .as_ref()
                     .filter(|events| events.selected_grant == grant.grant_id)
                 {
-                    let (bus, mailbox) = messaging.session.custody_scope();
+                    let (bus, mailbox) = peer_session.session.custody_scope();
                     match events.health(&identity, bus, mailbox, &messaging.custody_limits) {
                         Ok(summary) => data["events_status"] = summary,
                         Err(error) => {
@@ -2229,7 +2309,10 @@ async fn mcp_request(
             let Some(messaging) = &app.messaging else {
                 return tool_unavailable(&id, false);
             };
-            let (bus, mailbox) = messaging.session.custody_scope();
+            let Some(peer_session) = messaging.resolve_peer_session(&identity) else {
+                return StatusCode::FORBIDDEN.into_response();
+            };
+            let (bus, mailbox) = peer_session.session.custody_scope();
             let result = match rpc.method.as_str() {
                 "events/list" => {
                     match serde_json::from_value::<EventList>(rpc.params) {
@@ -2377,12 +2460,15 @@ fn load_configuration(config_file: &Path) -> Result<Configuration, StartupError>
         resolve_profile_path(directory, &mut events.key_file);
     }
     if let Some(messaging) = &mut config.messaging {
-        resolve_profile_path(directory, &mut messaging.xmsg.register_socket);
-        resolve_profile_path(directory, &mut messaging.xmsg.agent_socket);
-        messaging
-            .xmsg
-            .validate()
-            .map_err(|_| StartupError::ConnectionConfiguration)?;
+        if messaging.xmsg.is_none() && messaging.peers.is_empty() {
+            return Err(StartupError::ConnectionConfiguration);
+        }
+        for xmsg in messaging.xmsg.iter_mut().chain(messaging.peers.iter_mut()) {
+            resolve_profile_path(directory, &mut xmsg.register_socket);
+            resolve_profile_path(directory, &mut xmsg.agent_socket);
+            xmsg.validate()
+                .map_err(|_| StartupError::ConnectionConfiguration)?;
+        }
     }
     Ok(config)
 }

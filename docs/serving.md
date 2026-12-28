@@ -781,3 +781,9 @@ The new explicit owner command `--state <store> migrate-authorization-server [--
 Public HTTPS access to AS discovery and `/oauth/*` is required even for tunneled MCP. Omit query strings from ingress access logs for `/oauth/*`; never log callback code/state. The hosted flow remains planned until its owner-run acceptance; existing 2026-11-10 hosted observations concern the legacy path.
 
 For local AS calls, normal sends, broker calls and stored reply receipt/reservation recovery use captured admission identity/grant and in-memory outbound policy through the request budget; later policy edits do not alter an admitted send. Custody reads (including attachment reads before and after the bus read)/ACK and reply-target ownership lookup with its pre-effect recheck retain the effect-point grant/revision fence. Disable before reply-target lookup refuses a new reply without a reservation or effect. Events subscribe/renew separately freshly verifies future wake authority. No durable policy snapshot or eligibility history is added; remote-profile behavior is unchanged.
+
+## Multi-peer sessions (planned)
+
+Planned, not yet released: `messaging.peers` configures an array of `xmsg` peer entries (each with its own `service`, `register_socket`, and `agent_socket`) instead of or alongside `messaging.xmsg`. Single-peer deployments keep `messaging.xmsg` unchanged. At startup, the gateway registers one `Session` per configured peer `service`; duplicate `service` names or an empty peer set refuse startup.
+
+Before any inbox, custody, receipt, attachment, cursor, outbound, or Events operation, the request binds `VerifiedIdentity::service()` to its exact `Session` (`resolve_peer_session`). An unmapped principal or unknown service is refused (`403 Forbidden`) with no default-first fallback, and cross-peer reads or cursors are rejected.

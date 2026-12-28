@@ -210,7 +210,7 @@ async fn production_rpc_and_session_poll_commit_ack_and_signed_owned_wake() {
             .messaging
             .as_ref()
             .unwrap()
-            .session
+            .first_session()
             .snapshot()
             .is_ok()
         {
@@ -234,7 +234,8 @@ async fn production_rpc_and_session_poll_commit_ack_and_signed_owned_wake() {
     assert_eq!(malformed["error"]["code"], -32602);
     serving
         .state
-        .event_worker
+        .event_workers
+        .first()
         .as_ref()
         .unwrap()
         .shutdown()
@@ -244,7 +245,7 @@ async fn production_rpc_and_session_poll_commit_ack_and_signed_owned_wake() {
         .messaging
         .as_ref()
         .unwrap()
-        .session
+        .first_session()
         .shutdown()
         .await
         .unwrap();
@@ -340,7 +341,7 @@ async fn real_pinned_node_custody_wakes_https_and_recovers_owned_body() {
         .messaging
         .as_ref()
         .unwrap()
-        .session
+        .first_session()
         .shutdown()
         .await
         .unwrap();
@@ -357,7 +358,7 @@ async fn real_pinned_node_custody_wakes_https_and_recovers_owned_body() {
             .messaging
             .as_ref()
             .unwrap()
-            .session
+            .first_session()
             .snapshot()
             .is_ok()
         {
@@ -388,7 +389,8 @@ async fn real_pinned_node_custody_wakes_https_and_recovers_owned_body() {
         .ends_with("actual addressed fixture text"));
     serving
         .state
-        .event_worker
+        .event_workers
+        .first()
         .as_ref()
         .unwrap()
         .shutdown()
@@ -398,7 +400,7 @@ async fn real_pinned_node_custody_wakes_https_and_recovers_owned_body() {
         .messaging
         .as_ref()
         .unwrap()
-        .session
+        .first_session()
         .shutdown()
         .await
         .unwrap();
@@ -478,7 +480,13 @@ async fn summarized_gap_history_keeps_live_session_ready() {
             .await
             .expect("coalesced history prevented session startup");
         assert_eq!(
-            serving.state.messaging.as_ref().unwrap().session.status()["state"],
+            serving
+                .state
+                .messaging
+                .as_ref()
+                .unwrap()
+                .first_session()
+                .status()["state"],
             "ready",
             "historical witness held readiness red"
         );
@@ -517,7 +525,7 @@ async fn summarized_gap_history_keeps_live_session_ready() {
             .messaging
             .as_ref()
             .unwrap()
-            .session
+            .first_session()
             .shutdown()
             .await
             .unwrap();
@@ -564,7 +572,8 @@ async fn callback_host_configuration_reaches_rpc_and_owner_runtime() {
     ));
     serving
         .state
-        .event_worker
+        .event_workers
+        .first()
         .as_ref()
         .unwrap()
         .shutdown()
@@ -574,7 +583,7 @@ async fn callback_host_configuration_reaches_rpc_and_owner_runtime() {
         .messaging
         .as_ref()
         .unwrap()
-        .session
+        .first_session()
         .shutdown()
         .await
         .unwrap();
