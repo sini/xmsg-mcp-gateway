@@ -1,6 +1,6 @@
 # Authentication profiles
 
-Planned, not yet released. Multiple verifier profiles let one canonical MCP resource accept separately configured OAuth integrations or retain an old issuer during a cutover. When paired with `messaging.peers`, each peer `service` gets its own `Session` bound by `VerifiedIdentity::service()` before any read or effect; unmapped principals are refused (`403 Forbidden`).
+Planned, not yet released. Multiple verifier profiles let one canonical MCP resource accept separately configured OAuth integrations or retain an old issuer during a cutover. With `messaging.xmsg` alone they share one xmsg service address and mailbox; when paired with `messaging.peers`, each configured peer `service` gets its own `Session` bound by `VerifiedIdentity::service()` before any read or effect, and unmapped principals are refused (`403 Forbidden`).
 
 The existing `verifier` object remains supported, including opaque access tokens. For explicit profiles use `verifier_profiles` instead; configure exactly one form. Each entry has the existing verifier fields plus optional `opaque_default` (false by default). The collection is bounded to 16 entries. Keep one service and canonical resource across all entries. Each exact `(issuer, hosted_client, audience)` selects one profile; omitted audience means the canonical resource. Subject, scopes, introspection endpoint, credential file, certificate and provider-address restrictions remain specific to that entry. Duplicate selection keys and duplicate grant bindings are refused.
 

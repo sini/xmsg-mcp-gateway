@@ -320,16 +320,15 @@ async fn cursor_is_bound_to_mailbox_revision_and_a_retained_anchor() {
         &serde_json::to_vec(&other_config).unwrap(),
     );
     let other_serving = mailbox.serving().await;
-    let (status, _, _) = request(
+    let (_, response, _) = request(
         &other_serving,
         "good-token",
         call("xmsg_inbox", json!({"after":cursor})),
     )
     .await;
     assert_eq!(
-        status,
-        axum::http::StatusCode::FORBIDDEN,
-        "unmapped principal refused before cursor read on another registered mailbox"
+        response["error"]["code"], -32602,
+        "cursor reused by another registered mailbox"
     );
     private_file(
         &mailbox.provider.config_file,

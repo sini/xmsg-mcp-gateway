@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -163,6 +164,7 @@ pub(crate) struct Session {
     bus: String,
     limits: custody::Limits,
     mailbox: String,
+    custody_paused: Arc<AtomicBool>,
 }
 
 pub(crate) fn warn_custody_deferred(
@@ -289,11 +291,14 @@ impl Session {
         let wake = Arc::new(Notify::new());
         let owner_wake = wake.clone();
         let shutdown_limits = custody_limits.clone();
+        let custody_paused = Arc::new(AtomicBool::new(false));
+        let owner_paused = custody_paused.clone();
         let subscriber = tracing::dispatcher::get_default(Clone::clone);
         let owner = tokio::spawn(
             async move {
                 let mut current = registered;
                 let mut observed_at = initial_observation;
+                let mut paused_at_cap = false;
                 let mut capacity_log = ingress.as_ref().map(|ingress| CapacityLog {
                     interval: ingress.capacity_log_interval,
                     last_sample: None,
@@ -327,40 +332,62 @@ impl Session {
                             };
                             match Store::open_for_dispatch(&file) {
                                 Ok(mut custody_store) => {
-                                    if custody_store.grant_enabled(&ingress.grant_id).unwrap_or(false)
-                                        && !custody_store
+                                    if custody_store.grant_enabled(&ingress.grant_id).unwrap_or(false) {
+                                        let at_cap = custody_store
                                             .peer_at_capacity(
                                                 &bus,
                                                 &owner_mailbox,
                                                 ingress.per_peer_max_items,
                                                 ingress.per_peer_max_bytes,
                                             )
-                                            .unwrap_or(false)
-                                    {
-                                        let received = tokio::select! {
-                                            result = custody::receive_one(
-                                                &mut custody_store,
-                                                &mut current,
-                                                &scope,
-                                                &ingress.limits,
-                                                SystemTime::now(),
-                                            ) => result,
-                                            _ = owner_stop.notified() => return,
-                                        };
-                                        match received {
-                                            Ok(Some(custody::Acceptance::Deferred { reason, capacity })) => {
-                                                warn_custody_deferred(&reason, &capacity);
-                                            },
-                                            Ok(Some(_)) => continue,
-                                            Ok(None) => {},
-                                            Err(custody::Error::Transport(error)) => {
-                                                publish.send_replace(State::Unavailable(Arc::new(
-                                                    Error::Registration(error),
-                                                )));
-                                                break;
+                                            .unwrap_or(false);
+                                        if at_cap {
+                                            if !paused_at_cap {
+                                                paused_at_cap = true;
+                                                owner_paused.store(true, Ordering::Relaxed);
+                                                tracing::warn!(
+                                                    target: "gateway_custody",
+                                                    mailbox = %owner_mailbox,
+                                                    grant_id = %ingress.grant_id,
+                                                    "custody intake paused at per-peer capacity"
+                                                );
                                             }
-                                            Err(_) => {
-                                                tracing::warn!(target: "gateway_custody", "custody unavailable; no acceptance acknowledgement claimed");
+                                        } else {
+                                            if paused_at_cap {
+                                                paused_at_cap = false;
+                                                owner_paused.store(false, Ordering::Relaxed);
+                                                tracing::info!(
+                                                    target: "gateway_custody",
+                                                    mailbox = %owner_mailbox,
+                                                    grant_id = %ingress.grant_id,
+                                                    "custody intake resumed after capacity freed"
+                                                );
+                                            }
+                                            let received = tokio::select! {
+                                                result = custody::receive_one(
+                                                    &mut custody_store,
+                                                    &mut current,
+                                                    &scope,
+                                                    &ingress.limits,
+                                                    SystemTime::now(),
+                                                ) => result,
+                                                _ = owner_stop.notified() => return,
+                                            };
+                                            match received {
+                                                Ok(Some(custody::Acceptance::Deferred { reason, capacity })) => {
+                                                    warn_custody_deferred(&reason, &capacity);
+                                                },
+                                                Ok(Some(_)) => continue,
+                                                Ok(None) => {},
+                                                Err(custody::Error::Transport(error)) => {
+                                                    publish.send_replace(State::Unavailable(Arc::new(
+                                                        Error::Registration(error),
+                                                    )));
+                                                    break;
+                                                }
+                                                Err(_) => {
+                                                    tracing::warn!(target: "gateway_custody", "custody unavailable; no acceptance acknowledgement claimed");
+                                                }
                                             }
                                         }
                                     }
@@ -432,6 +459,7 @@ impl Session {
             bus: shutdown_bus,
             limits: shutdown_limits,
             mailbox,
+            custody_paused,
         })
     }
 
@@ -489,7 +517,11 @@ impl Session {
     pub(crate) fn status(&self) -> serde_json::Value {
         match self.snapshot() {
             Ok(snapshot) => {
-                serde_json::json!({"state":"ready","mailbox":snapshot.endpoint.sender()})
+                serde_json::json!({
+                    "state": "ready",
+                    "mailbox": snapshot.endpoint.sender(),
+                    "custody_paused": self.custody_paused.load(Ordering::Relaxed)
+                })
             }
             Err(error) => {
                 let (state, reason) = match &*error {
@@ -777,5 +809,151 @@ mod tests {
             ("max_bytes".into(), "30000".into()),
         ]);
         assert_eq!(lines.as_slice(), &[expected.clone(), expected]);
+    }
+
+    #[tokio::test]
+    async fn custody_paused_status_reflects_atomic_flag() {
+        use crate::serving::register_for_startup;
+        use serde_json::json;
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let file = dir.path().join("store.db");
+        let mut store = Store::initialize(&file).unwrap();
+        store.migrate_custody().unwrap();
+        store.migrate_outbound().unwrap();
+        store
+            .enroll(
+                "grant",
+                &crate::grants::Binding {
+                    service: "gateway".into(),
+                    issuer: "https://issuer.example/".into(),
+                    resource: "https://gateway.example/mcp".into(),
+                    subject: "owner".into(),
+                    hosted_client: "hosted-client".into(),
+                },
+            )
+            .unwrap();
+        store.set_enabled("grant", 1, true).unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO custody_items(
+                    bus, upstream_id, event_id, grant_id, grant_revision,
+                    mailbox, owner, origin, text, envelope, in_reply_to,
+                    fingerprint, received_at, expires_at, held
+                ) VALUES('bus', 'up-1', 'evt-1', 'grant', 1, 'gateway@bus', 'owner', '\"sender@bus\"', 'full', NULL, NULL, 'fp-1', 1, 9999999999, 1)",
+                [],
+            )
+            .unwrap();
+
+        let reg_sock = dir.path().join("reg.sock");
+        let agent_sock = dir.path().join("agent.sock");
+        let listener = UnixListener::bind(&reg_sock).unwrap();
+        std::fs::set_permissions(&reg_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let reg_task = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    stream.read_line(&mut line).await.unwrap();
+                    let ready = json!({
+                        "status": "ok",
+                        "address": "gateway@bus",
+                        "node": "bus",
+                        "reply_ttl_secs": 604800,
+                        "idempotency_ttl_secs": 604800,
+                        "svc_queue_cap": 1000,
+                        "max_body_bytes": 65536
+                    });
+                    stream
+                        .get_mut()
+                        .write_all(format!("{ready}\n").as_bytes())
+                        .await
+                        .unwrap();
+                    loop {
+                        line.clear();
+                        if stream.read_line(&mut line).await.unwrap() == 0 {
+                            break;
+                        }
+                        stream
+                            .get_mut()
+                            .write_all(b"{\"action\":\"timeout\"}\n")
+                            .await
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        let config = XmsgConfig {
+            service: "gateway".into(),
+            expected_node: "bus".into(),
+            daemon_uid: xmsg::client::current_uid(),
+            register_socket: reg_sock,
+            agent_socket: agent_sock,
+            max_frame_bytes: 65536,
+            operation_timeout_ms: 5000,
+        };
+        let manifest = DeploymentManifest {
+            reply_ttl_secs: 604800,
+            idempotency_ttl_secs: 604800,
+            svc_queue_cap: 1000,
+            dedup_lifetime_secs: 604800,
+            max_framed_bytes: 65536,
+        };
+        let registered = register_for_startup(&config, &manifest, &store)
+            .await
+            .unwrap();
+        let peer_store = Store::open(&file).unwrap();
+        let session = Session::start(
+            config,
+            manifest,
+            registered,
+            file.clone(),
+            peer_store,
+            Some(Ingress {
+                grant_id: "grant".into(),
+                limits: custody::Limits::default(),
+                capacity_log_interval: Duration::from_secs(60),
+                per_peer_max_items: Some(1),
+                per_peer_max_bytes: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        // While at per-peer custody cap=1, Session::status() reports custody_paused: true.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session.status()["custody_paused"] == json!(true) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("session did not enter custody_paused=true");
+
+        // Free capacity -> Session::status() transitions back to custody_paused: false.
+        let conn = rusqlite::Connection::open(&file).unwrap();
+        conn.execute("DELETE FROM custody_items WHERE event_id='evt-1'", [])
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if session.status()["custody_paused"] == json!(false) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("session did not clear custody_paused=false");
+
+        reg_task.abort();
     }
 }

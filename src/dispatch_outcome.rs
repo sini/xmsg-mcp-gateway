@@ -86,6 +86,7 @@ pub(crate) fn outbound(error: &outbound::Error) -> (&'static str, &'static str) 
         Error::Configuration => "configuration",
         Error::Deadline => "deadline",
         Error::Capacity => "capacity",
+        Error::PeerCapacity => "peer_capacity",
         Error::Busy => "store_busy",
         Error::Worker => "worker_join",
         Error::Authority(e) => authority(e),

@@ -32,6 +32,8 @@ pub enum Error {
     Deadline,
     #[error("outbound reservation capacity exhausted")]
     Capacity,
+    #[error("per-peer outbound reservation capacity exhausted")]
+    PeerCapacity,
     #[error("outbound store busy; operation not submitted, retry the same request_id")]
     Busy,
     #[error("read worker unavailable")]
@@ -866,26 +868,10 @@ fn reservation_usage(
     .map_err(Into::into)
 }
 
-pub(crate) fn check_peer_capacity(
-    store: &Store,
-    sender: &str,
-    max_reservations: Option<i64>,
-    max_retained_bytes: Option<i64>,
-    prospective_bytes: usize,
-) -> Result<(), Error> {
-    if max_reservations.is_none() && max_retained_bytes.is_none() {
-        return Ok(());
-    }
-    let attachments_ready = crate::attachment_store::ready(&store.connection)?;
-    let (count, bytes) = reservation_usage(&store.connection, attachments_ready, Some(sender))?;
-    if max_reservations.is_some_and(|cap| count >= cap)
-        || max_retained_bytes.is_some_and(|cap| {
-            bytes.saturating_add(i64::try_from(prospective_bytes).unwrap_or(i64::MAX)) > cap
-        })
-    {
-        return Err(Error::Capacity);
-    }
-    Ok(())
+#[derive(Clone, Copy, Default)]
+pub(crate) struct PeerStorageCap {
+    pub(crate) max_reservations: Option<i64>,
+    pub(crate) max_retained_bytes: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -1515,12 +1501,15 @@ pub async fn dispatch(
         bus_instance,
         request,
         limits,
+        PeerStorageCap::default(),
         None,
         started,
     )
     .await
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch_verified(
     store: &mut Store,
     service: &Endpoint,
@@ -1529,6 +1518,30 @@ pub(crate) async fn dispatch_verified(
     bus_instance: &str,
     request: &Request,
     limits: &Limits,
+) -> Result<Outcome, Error> {
+    dispatch_verified_bounded(
+        store,
+        service,
+        verifier,
+        context,
+        bus_instance,
+        request,
+        limits,
+        PeerStorageCap::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn dispatch_verified_bounded(
+    store: &mut Store,
+    service: &Endpoint,
+    verifier: &crate::auth::Verifier,
+    context: &VerifiedContext,
+    bus_instance: &str,
+    request: &Request,
+    limits: &Limits,
+    peer_cap: PeerStorageCap,
 ) -> Result<Outcome, Error> {
     limits.validate()?;
     let mut connection = Store::open_for_dispatch(&store.file)?;
@@ -1540,6 +1553,7 @@ pub(crate) async fn dispatch_verified(
         bus_instance,
         request,
         limits,
+        peer_cap,
         None,
         std::time::Instant::now(),
     )
@@ -1547,7 +1561,7 @@ pub(crate) async fn dispatch_verified(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn dispatch_selected(
+pub(crate) async fn dispatch_selected_bounded(
     store: &mut Store,
     service: &Endpoint,
     verifier: &crate::auth::Verifier,
@@ -1555,6 +1569,7 @@ pub(crate) async fn dispatch_selected(
     bus_instance: &str,
     request: &Request,
     limits: &Limits,
+    peer_cap: PeerStorageCap,
     selected_grant: &str,
 ) -> Result<Outcome, Error> {
     limits.validate()?;
@@ -1567,6 +1582,7 @@ pub(crate) async fn dispatch_selected(
         bus_instance,
         request,
         limits,
+        peer_cap,
         Some(selected_grant),
         std::time::Instant::now(),
     )
@@ -1620,6 +1636,7 @@ async fn dispatch_on_connection(
     bus_instance: &str,
     request: &Request,
     limits: &Limits,
+    peer_cap: PeerStorageCap,
     selected_grant: Option<&str>,
     started: std::time::Instant,
 ) -> Result<Outcome, Error> {
@@ -1729,6 +1746,7 @@ async fn dispatch_on_connection(
             bus_instance,
             request,
             limits,
+            peer_cap,
             &owner,
             &may_have_submitted,
             selected_grant,
@@ -1862,6 +1880,7 @@ async fn submit(
     bus_instance: &str,
     request: &Request,
     limits: &Limits,
+    peer_cap: PeerStorageCap,
     owner: &str,
     may_have_submitted: &AtomicBool,
     selected_grant: Option<&str>,
@@ -2041,6 +2060,20 @@ async fn submit(
                     > limits.max_retained_bytes
             {
                 return Err(Error::Capacity);
+            }
+            if peer_cap.max_reservations.is_some() || peer_cap.max_retained_bytes.is_some() {
+                let (peer_count, peer_bytes) =
+                    reservation_usage(&tx, attachments_ready, Some(sender))?;
+                if peer_cap
+                    .max_reservations
+                    .is_some_and(|cap| peer_count >= cap)
+                    || peer_cap.max_retained_bytes.is_some_and(|cap| {
+                        peer_bytes.saturating_add(i64::try_from(retained_size).unwrap_or(i64::MAX))
+                            > cap
+                    })
+                {
+                    return Err(Error::PeerCapacity);
+                }
             }
             tx.execute(
                 "INSERT INTO outbound_request_fences(owner,request_id) VALUES(?1,?2)",

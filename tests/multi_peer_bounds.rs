@@ -90,10 +90,28 @@ fn spawn_controllable_agent_socket(
                     release.notified().await;
                 }
                 let req: Value = serde_json::from_str(line.trim()).unwrap_or(json!({}));
-                let response = if req.get("action").and_then(|v| v.as_str()) == Some("send")
-                    || req.get("to").is_some()
+                let response = if matches!(
+                    req.get("action").and_then(|v| v.as_str()),
+                    Some("send" | "send_service")
+                ) || req.get("to").is_some()
                 {
-                    json!({"status":"ok","receipt":"rcpt-1","message_id":"msg-1"})
+                    json!({"status":"ok","message_id":"msg-1","address":"receiver@bus","outcome":"delivered"})
+                } else if req.get("action").and_then(|v| v.as_str()) == Some("list") {
+                    json!({
+                        "status": "ok",
+                        "nodes": [{"node": "bus", "status": "ok"}],
+                        "recipients": [{
+                            "address": "receiver@bus",
+                            "node": "bus",
+                            "kind": "service",
+                            "harness": "svc",
+                            "status": "live",
+                            "label": "receiver",
+                            "user": "fixture-user"
+                        }],
+                        "total": 1,
+                        "truncated": false
+                    })
                 } else {
                     json!({"status":"ok","sessions":[]})
                 };
@@ -384,15 +402,20 @@ async fn per_peer_storage_caps_refuse_new_intake_without_eviction_or_cross_peer_
         ))
         .unwrap();
     let resp_a = serving.router().oneshot(send_req_a).await.unwrap();
-    assert_eq!(resp_a.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        resp_a
-            .headers()
-            .get(axum::http::header::RETRY_AFTER)
-            .and_then(|v| v.to_str().ok()),
-        Some("1")
-    );
+    let status_a = resp_a.status();
+    let retry_after_a = resp_a
+        .headers()
+        .get(axum::http::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let body_a_bytes = to_bytes(resp_a.into_body(), 65536).await.unwrap();
+    assert_eq!(
+        status_a,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "body={}",
+        String::from_utf8_lossy(&body_a_bytes)
+    );
+    assert_eq!(retry_after_a.as_deref(), Some("1"));
     let body_a: Value = serde_json::from_slice(&body_a_bytes).unwrap();
     assert_eq!(body_a["error"]["code"], -32004);
     assert_eq!(body_a["error"]["data"]["retryable"], json!(true));
@@ -653,6 +676,178 @@ async fn per_peer_custody_cap_applies_backpressure_and_delivers_after_capacity_f
             .unwrap();
         assert_eq!(stored, 1);
     }
+
+    reg_task.abort();
+    agent_task.abort();
+}
+
+#[tokio::test]
+async fn per_peer_cap_allows_same_request_id_retry_and_send_only_expiry_recovery() {
+    let mut fixture = Fixture::new();
+    let directory = fixture.keys._directory.path().to_path_buf();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key_file = directory.join("events-key");
+    {
+        let mut store = Store::open(&fixture.store_file).unwrap();
+        migrate_all(&mut store, &key_file);
+        store
+            .set_outbound_policy("grant", 2, &send_policy())
+            .unwrap();
+    }
+
+    let reg_sock = directory.join("register.sock");
+    let agent_sock = directory.join("agent.sock");
+    let reg_task = spawn_mock_register_socket(&reg_sock, "gateway");
+    let agent_task = spawn_controllable_agent_socket(&agent_sock, None);
+
+    fixture.config["request_timeout_ms"] = json!(60000);
+    // Send-only peer (no `events` configured) with per_peer_max_reservations = 1.
+    fixture.config["messaging"] = json!({
+        "xmsg": xmsg_peer_config("gateway", &reg_sock, &agent_sock),
+        "manifest": {
+            "reply_ttl_secs": 604800,
+            "idempotency_ttl_secs": 604800,
+            "svc_queue_cap": 1000,
+            "dedup_lifetime_secs": 604800,
+            "max_framed_bytes": 65536
+        },
+        "result_recovery_secs": 604800,
+        "submission_timeout_ms": 5000,
+        "max_reservations": 100,
+        "max_retained_bytes": 1048576,
+        "per_peer_max_reservations": 1
+    });
+    std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
+
+    let serving = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+
+    // First send succeeds and fills per_peer_max_reservations = 1.
+    let (status1, body1, _) = request(
+        &serving,
+        "good-token",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"to":"receiver@bus","text":"first","request_id":"req-retry-1"}}}),
+    )
+    .await;
+    assert_eq!(status1, StatusCode::OK, "{body1}");
+    assert_eq!(
+        body1["result"]["structuredContent"]["state"],
+        json!("confirmed")
+    );
+    let receipt = body1["result"]["structuredContent"]["receipt"].clone();
+
+    // Same-request_id retry at cap=1 returns the original receipt (200), NOT 503.
+    let (status_retry, body_retry, _) = request(
+        &serving,
+        "good-token",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"to":"receiver@bus","text":"first","request_id":"req-retry-1"}}}),
+    )
+    .await;
+    assert_eq!(status_retry, StatusCode::OK, "{body_retry}");
+    assert_eq!(
+        body_retry["result"]["structuredContent"]["receipt"],
+        receipt
+    );
+
+    // Different request_id at cap=1 is refused with 503.
+    let (status_cap, _, _) = request(
+        &serving,
+        "good-token",
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"to":"receiver@bus","text":"second","request_id":"req-new-2"}}}),
+    )
+    .await;
+    assert_eq!(status_cap, StatusCode::SERVICE_UNAVAILABLE);
+
+    // Expire the old row so retire_outbound removes it inside submit -> new send succeeds!
+    {
+        let conn = rusqlite::Connection::open(&fixture.store_file).unwrap();
+        conn.execute(
+            "UPDATE outbound_reservations SET created_at=1, retry_until=2, recovery_until=2 WHERE request_id='req-retry-1'",
+            [],
+        )
+        .unwrap();
+    }
+    let (status_after, body_after, _) = request(
+        &serving,
+        "good-token",
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"to":"receiver@bus","text":"after expiry","request_id":"req-new-2"}}}),
+    )
+    .await;
+    assert_eq!(status_after, StatusCode::OK, "{body_after}");
+    assert_eq!(
+        body_after["result"]["structuredContent"]["state"],
+        json!("confirmed")
+    );
+
+    reg_task.abort();
+    agent_task.abort();
+}
+
+#[tokio::test]
+async fn single_peer_global_cap_returns_200_and_allows_differing_xmsg_service() {
+    let mut fixture = Fixture::new();
+    let directory = fixture.keys._directory.path().to_path_buf();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key_file = directory.join("events-key");
+    {
+        let mut store = Store::open(&fixture.store_file).unwrap();
+        migrate_all(&mut store, &key_file);
+        store
+            .set_outbound_policy("grant", 2, &send_policy())
+            .unwrap();
+    }
+
+    let reg_sock = directory.join("register.sock");
+    let agent_sock = directory.join("agent.sock");
+    // Single-peer `xmsg.service` ("custom-xmsg-svc") differs from `verifier.service` ("gateway").
+    let reg_task = spawn_mock_register_socket(&reg_sock, "custom-xmsg-svc");
+    let agent_task = spawn_controllable_agent_socket(&agent_sock, None);
+
+    fixture.config["request_timeout_ms"] = json!(60000);
+    fixture.config["messaging"] = json!({
+        "xmsg": xmsg_peer_config("custom-xmsg-svc", &reg_sock, &agent_sock),
+        "manifest": {
+            "reply_ttl_secs": 604800,
+            "idempotency_ttl_secs": 604800,
+            "svc_queue_cap": 1000,
+            "dedup_lifetime_secs": 604800,
+            "max_framed_bytes": 65536
+        },
+        "result_recovery_secs": 604800,
+        "submission_timeout_ms": 5000,
+        "max_reservations": 1,
+        "max_retained_bytes": 1048576
+    });
+    std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
+
+    let serving = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+
+    // First send succeeds (even with xmsg.service != verifier.service).
+    let (status1, body1, _) = request(
+        &serving,
+        "good-token",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"to":"receiver@bus","text":"one","request_id":"req-global-1"}}}),
+    )
+    .await;
+    assert_eq!(status1, StatusCode::OK, "{body1}");
+    assert_eq!(
+        body1["result"]["structuredContent"]["state"],
+        json!("confirmed")
+    );
+
+    // Second send hits global max_reservations=1 -> HTTP 200 with submitted: false (matches main).
+    let (status2, body2, _) = request(
+        &serving,
+        "good-token",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"to":"receiver@bus","text":"two","request_id":"req-global-2"}}}),
+    )
+    .await;
+    assert_eq!(status2, StatusCode::OK, "{body2}");
+    assert_eq!(body2["error"]["code"], json!(-32004));
+    assert_eq!(body2["error"]["data"]["submitted"], json!(false));
 
     reg_task.abort();
     agent_task.abort();

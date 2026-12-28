@@ -175,8 +175,20 @@ pub(crate) fn capacity_after_cutover(
 ) -> rusqlite::Result<Capacity> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let retired = if version >= crate::authorization_server::SCHEMA_VERSION {
-        "grant_id <> COALESCE(?2, (SELECT to_grant FROM events_cutover ORDER BY seq DESC LIMIT 1))
-         AND (grant_id = ?1 OR grant_id IN (SELECT from_grant FROM events_cutover))"
+        "c.grant_id <> COALESCE(
+             CASE
+                 WHEN (SELECT service FROM grants WHERE id = c.grant_id)
+                    = (SELECT service FROM grants WHERE id = ?2)
+                 THEN ?2
+             END,
+             (SELECT ec.to_grant
+              FROM events_cutover ec
+              JOIN grants gt ON gt.id = ec.to_grant
+              JOIN grants gc ON gc.id = c.grant_id
+              WHERE gt.service = gc.service
+              ORDER BY ec.seq DESC LIMIT 1)
+         )
+         AND (c.grant_id = ?1 OR c.grant_id IN (SELECT from_grant FROM events_cutover))"
     } else {
         "?1 IS NOT NULL AND ?2 IS NOT NULL AND 0"
     };
@@ -187,7 +199,7 @@ pub(crate) fn capacity_after_cutover(
         ""
     };
     let (rows, bytes, retired_rows) = conn.query_row(
-        &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(text AS BLOB))+length(CAST(envelope AS BLOB))+length(CAST(origin AS BLOB))+COALESCE(length(CAST(in_reply_to AS BLOB)),0){stored_refs}),0),COUNT(*) FILTER (WHERE {retired}) FROM custody_items"),
+        &format!("SELECT COUNT(*),COALESCE(SUM(length(CAST(text AS BLOB))+length(CAST(envelope AS BLOB))+length(CAST(origin AS BLOB))+COALESCE(length(CAST(in_reply_to AS BLOB)),0){stored_refs}),0),COUNT(*) FILTER (WHERE {retired}) FROM custody_items c"),
         params![from, to],
         |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
@@ -207,10 +219,40 @@ pub(crate) fn cutover_matches(conn: &rusqlite::Connection, grant: &str) -> rusql
     if version < crate::authorization_server::SCHEMA_VERSION {
         return Ok(true);
     }
+    let service: Option<String> = conn
+        .query_row("SELECT service FROM grants WHERE id = ?1", [grant], |row| {
+            row.get(0)
+        })
+        .optional()?
+        .flatten();
+    let Some(service) = service.filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    let invalid_cutover: bool = conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM events_cutover ec
+             LEFT JOIN grants gf ON gf.id = ec.from_grant
+             LEFT JOIN grants gt ON gt.id = ec.to_grant
+             WHERE gf.id IS NULL
+                OR gt.id IS NULL
+                OR gf.service IS NULL OR gf.service = ''
+                OR gt.service IS NULL OR gt.service = ''
+                OR gf.service IS NOT gt.service
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    if invalid_cutover {
+        return Ok(false);
+    }
     let selected: Option<String> = conn
         .query_row(
-            "SELECT to_grant FROM events_cutover ORDER BY seq DESC LIMIT 1",
-            [],
+            "SELECT ec.to_grant
+             FROM events_cutover ec
+             JOIN grants gt ON gt.id = ec.to_grant
+             WHERE gt.service = ?1
+             ORDER BY ec.seq DESC LIMIT 1",
+            [service],
             |row| row.get(0),
         )
         .optional()?;
@@ -1671,5 +1713,240 @@ mod attachment_custody_tests {
                 .unwrap(),
             1
         );
+    }
+}
+
+#[cfg(test)]
+mod cutover_isolation_tests {
+    use super::*;
+    use crate::authorization_server::validate_events_authority;
+    use crate::grants::{Binding, Store};
+
+    fn as_store_with_peers() -> (tempfile::TempDir, Store, Binding, Binding) {
+        let dir = tempfile::tempdir().unwrap();
+        let key_file = dir.path().join("events-key");
+        let store_file = dir.path().join("store.sqlite");
+        std::fs::write(&key_file, [7u8; 32]).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let key = crate::event_store::EventKey::load(&key_file).unwrap();
+        let mut store = Store::initialize(&store_file).unwrap();
+        let binding_a = Binding {
+            service: "peer-a".into(),
+            issuer: "https://issuer.example".into(),
+            resource: "https://gw.example/mcp".into(),
+            subject: "sub-a".into(),
+            hosted_client: "client-a".into(),
+        };
+        let binding_b = Binding {
+            service: "peer-b".into(),
+            issuer: "https://issuer.example".into(),
+            resource: "https://gw.example/mcp".into(),
+            subject: "sub-b".into(),
+            hosted_client: "client-b".into(),
+        };
+        store.migrate_profiles().unwrap();
+        store.migrate_custody().unwrap();
+        store.migrate_outbound().unwrap();
+        store.migrate_events(&key).unwrap();
+        store.migrate_retirement().unwrap();
+        store.migrate_outbound_owner().unwrap();
+        store.migrate_authorization_server().unwrap();
+        store.enroll("grant-a1", &binding_a).unwrap();
+        store.enroll("grant-a2", &binding_a).unwrap();
+        store.enroll("grant-b1", &binding_b).unwrap();
+        (dir, store, binding_a, binding_b)
+    }
+
+    #[test]
+    fn cutover_matches_refuses_dangling_cross_service_and_unknown_or_null_service() {
+        let (_dir, store, _binding_a, _binding_b) = as_store_with_peers();
+
+        // Unknown grant -> false (does not fall through to "no marker").
+        assert!(!cutover_matches(&store.connection, "unknown-grant").unwrap());
+
+        // Grant with empty service -> false.
+        store
+            .connection
+            .execute(
+                "INSERT INTO grants(id, enabled, revision, service, issuer, resource, subject, hosted_client)
+                 VALUES('grant-empty', 1, 1, '', 'iss', 'res', 'sub', 'cli')",
+                [],
+            )
+            .unwrap();
+        assert!(!cutover_matches(&store.connection, "grant-empty").unwrap());
+
+        // Valid cutover for peer-a leaves peer-b valid.
+        store
+            .connection
+            .execute(
+                "INSERT INTO events_cutover(from_grant, to_grant, at, operator, reason, abandoned)
+                 VALUES('grant-a1', 'grant-a2', 100, 'op', 'rotate', 0)",
+                [],
+            )
+            .unwrap();
+        assert!(cutover_matches(&store.connection, "grant-a2").unwrap());
+        assert!(!cutover_matches(&store.connection, "grant-a1").unwrap());
+        assert!(cutover_matches(&store.connection, "grant-b1").unwrap());
+
+        // Condition 1: dangling from_grant or to_grant refuses all cutover_matches.
+        store
+            .connection
+            .execute(
+                "INSERT INTO events_cutover(from_grant, to_grant, at, operator, reason, abandoned)
+                 VALUES('missing-from', 'grant-a2', 101, 'op', 'dangling', 0)",
+                [],
+            )
+            .unwrap();
+        assert!(!cutover_matches(&store.connection, "grant-a2").unwrap());
+        assert!(!cutover_matches(&store.connection, "grant-b1").unwrap());
+        store
+            .connection
+            .execute(
+                "DELETE FROM events_cutover WHERE from_grant='missing-from'",
+                [],
+            )
+            .unwrap();
+
+        // Condition 2: marker spanning two services refuses all cutover_matches.
+        store
+            .connection
+            .execute(
+                "INSERT INTO events_cutover(from_grant, to_grant, at, operator, reason, abandoned)
+                 VALUES('grant-a2', 'grant-b1', 102, 'op', 'cross', 0)",
+                [],
+            )
+            .unwrap();
+        assert!(!cutover_matches(&store.connection, "grant-a2").unwrap());
+        assert!(!cutover_matches(&store.connection, "grant-b1").unwrap());
+    }
+
+    #[test]
+    fn capacity_after_cutover_isolates_services_and_matches_single_peer() {
+        let (_dir, store, _binding_a, _binding_b) = as_store_with_peers();
+        let limits = Limits::default();
+
+        // Seed 1 row on grant-a1 (will be retired by a1 -> a2) and 1 row on grant-b1 (peer-b).
+        for (idx, (grant, mailbox)) in [("grant-a1", "peer-a@bus"), ("grant-b1", "peer-b@bus")]
+            .iter()
+            .enumerate()
+        {
+            store
+                .connection
+                .execute(
+                    "INSERT INTO custody_items(bus,upstream_id,event_id,grant_id,grant_revision,mailbox,owner,origin,text,envelope,fingerprint,received_at,expires_at,held)
+                     VALUES('bus', ?1, ?1, ?2, 1, ?3, 'owner', '{}', 'hi', NULL, ?1, 1, 999999, 1)",
+                    params![format!("evt-{idx}"), grant, mailbox],
+                )
+                .unwrap();
+        }
+
+        // Before cutover: both rows active.
+        let before = capacity_after_cutover(&store.connection, &limits, false, None).unwrap();
+        assert_eq!(before.active_rows, 2);
+        assert_eq!(before.retired_rows, 0);
+
+        // During peer-a transition (a1 -> a2): grant-a1 is retired, grant-b1 stays active.
+        let during = capacity_after_cutover(
+            &store.connection,
+            &limits,
+            false,
+            Some(("grant-a1", "grant-a2")),
+        )
+        .unwrap();
+        assert_eq!(during.active_rows, 1);
+        assert_eq!(during.retired_rows, 1);
+
+        // Persist peer-a cutover marker and verify without transition arg: still 1 active (peer-b), 1 retired (peer-a).
+        store
+            .connection
+            .execute(
+                "INSERT INTO events_cutover(from_grant, to_grant, at, operator, reason, abandoned)
+                 VALUES('grant-a1', 'grant-a2', 100, 'op', 'rotate', 0)",
+                [],
+            )
+            .unwrap();
+        let after = capacity_after_cutover(&store.connection, &limits, false, None).unwrap();
+        assert_eq!(after.active_rows, 1);
+        assert_eq!(after.retired_rows, 1);
+
+        // Single-peer behavior: add a row on grant-a2; grant-a1 stays retired while grant-a2 is active.
+        store
+            .connection
+            .execute(
+                "INSERT INTO custody_items(bus,upstream_id,event_id,grant_id,grant_revision,mailbox,owner,origin,text,envelope,fingerprint,received_at,expires_at,held)
+                 VALUES('bus', 'evt-a2', 'evt-a2', 'grant-a2', 1, 'peer-a@bus', 'owner', '{}', 'hi', NULL, 'evt-a2', 2, 999999, 1)",
+                [],
+            )
+            .unwrap();
+        let with_a2 = capacity_after_cutover(&store.connection, &limits, false, None).unwrap();
+        assert_eq!(with_a2.active_rows, 2);
+        assert_eq!(with_a2.retired_rows, 1);
+    }
+
+    #[test]
+    fn validate_events_authority_scopes_to_service_and_refuses_same_service_mismatch_and_dangling()
+    {
+        let (_dir, store, binding_a, binding_b) = as_store_with_peers();
+
+        // Subscriptions for both peer-a and peer-b with their own distinct subjects -> both validate!
+        store
+            .connection
+            .execute(
+                "INSERT INTO event_subscriptions(id,owner_key,service,issuer,resource,subject,hosted_client,bus,mailbox,grant_id,grant_revision,generation,expires,url,secret,old_secret,bearer,rotation_until,status,callback_cursor,observation_checkpoint,verified_at,token_family)
+                 VALUES('sub-a','owner-a',?1,?2,?3,?4,?5,'bus','peer-a@bus','grant-a1',1,1,999999,X'00',X'00',NULL,X'00',0,'active',0,0,1,NULL)",
+                params![
+                    binding_a.service,
+                    binding_a.issuer,
+                    binding_a.resource,
+                    binding_a.subject,
+                    binding_a.hosted_client
+                ],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO event_subscriptions(id,owner_key,service,issuer,resource,subject,hosted_client,bus,mailbox,grant_id,grant_revision,generation,expires,url,secret,old_secret,bearer,rotation_until,status,callback_cursor,observation_checkpoint,verified_at,token_family)
+                 VALUES('sub-b','owner-b',?1,?2,?3,?4,?5,'bus','peer-b@bus','grant-b1',1,1,999999,X'00',X'00',NULL,X'00',0,'active',0,0,1,NULL)",
+                params![
+                    binding_b.service,
+                    binding_b.issuer,
+                    binding_b.resource,
+                    binding_b.subject,
+                    binding_b.hosted_client
+                ],
+            )
+            .unwrap();
+        validate_events_authority(&store.connection, &binding_a).unwrap();
+        validate_events_authority(&store.connection, &binding_b).unwrap();
+
+        // Wrong subject for the SAME service (peer-a) must be refused!
+        let wrong_subject_a = Binding {
+            subject: "wrong-sub".into(),
+            ..binding_a.clone()
+        };
+        assert!(validate_events_authority(&store.connection, &wrong_subject_a).is_err());
+
+        // Dangling grant in custody_items must be refused!
+        store
+            .connection
+            .execute(
+                "INSERT INTO custody_items(bus,upstream_id,event_id,grant_id,grant_revision,mailbox,owner,origin,text,envelope,fingerprint,received_at,expires_at,held)
+                 VALUES('bus', 'evt-dangling', 'evt-dangling', 'missing-grant', 1, 'peer-a@bus', 'owner', '{}', 'hi', NULL, 'evt-dangling', 1, 999999, 1)",
+                [],
+            )
+            .unwrap();
+        assert!(validate_events_authority(&store.connection, &binding_a).is_err());
+        store
+            .connection
+            .execute(
+                "DELETE FROM custody_items WHERE event_id='evt-dangling'",
+                [],
+            )
+            .unwrap();
     }
 }

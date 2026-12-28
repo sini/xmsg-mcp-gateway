@@ -737,13 +737,18 @@ pub(crate) fn validate_events_authority(
              SELECT grant_id FROM custody_items
              UNION SELECT from_grant FROM events_cutover
              UNION SELECT to_grant FROM events_cutover
-         ), bindings(service, resource, subject) AS (
-             SELECT service, resource, subject FROM event_subscriptions
-             UNION ALL SELECT g.service, g.resource, g.subject
-             FROM referenced r LEFT JOIN grants g ON g.id=r.id
          )
-         SELECT EXISTS(SELECT 1 FROM bindings
-             WHERE service IS NOT ?1 OR resource IS NOT ?2 OR subject IS NOT ?3)",
+         SELECT EXISTS(
+             SELECT 1 FROM event_subscriptions
+             WHERE service IS NULL OR service = ''
+                OR (service = ?1 AND (resource IS NOT ?2 OR subject IS NOT ?3))
+         ) OR EXISTS(
+             SELECT 1 FROM referenced r
+             LEFT JOIN grants g ON g.id = r.id
+             WHERE g.id IS NULL
+                OR g.service IS NULL OR g.service = ''
+                OR (g.service = ?1 AND (g.resource IS NOT ?2 OR g.subject IS NOT ?3))
+         )",
         params![binding.service, binding.resource, binding.subject],
         |row| row.get(0),
     )?;
@@ -857,12 +862,23 @@ impl Store {
         Ok(Cutover::Complete)
     }
     pub(crate) fn validate_cutover_selection(&self, selected: Option<&str>) -> Result<(), Error> {
-        if self
-            .selected_cutover_grant()?
-            .as_deref()
-            .is_some_and(|expected| Some(expected) != selected)
-        {
-            return Err(Error::Configuration);
+        let version: i64 = self
+            .connection
+            .pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if version < SCHEMA_VERSION {
+            return Ok(());
+        }
+        match selected {
+            None => {
+                if self.selected_cutover_grant()?.is_some() {
+                    return Err(Error::Configuration);
+                }
+            }
+            Some(grant) => {
+                if !crate::custody::cutover_matches(&self.connection, grant)? {
+                    return Err(Error::Configuration);
+                }
+            }
         }
         Ok(())
     }

@@ -63,7 +63,11 @@ fn spawn_mock_register_socket_with_deliveries(
                     if req.get("action").and_then(|v| v.as_str()) == Some("ack")
                         || req.get("ack").is_some()
                     {
-                        if let Some(id) = req.get("message_id").and_then(|v| v.as_str()) {
+                        if let Some(id) = req
+                            .get("messageId")
+                            .or_else(|| req.get("message_id"))
+                            .and_then(|v| v.as_str())
+                        {
                             acked.lock().unwrap().push(id.to_owned());
                         }
                         stream
@@ -627,10 +631,249 @@ async fn kill_switch_fence_stops_new_work_and_releases_no_buffered_rows() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_ne!(
-        status_b["result"]["structuredContent"]["receipt_id"],
-        json!("rcpt-a-1")
+    assert_eq!(
+        status_b["result"]["structuredContent"]["state"],
+        json!("not_found")
     );
+    assert!(!status_b.to_string().contains("rcpt-a-1"));
+
+    reg_a_task.abort();
+    reg_b_task.abort();
+    agent_a_task.abort();
+    agent_b_task.abort();
+}
+
+#[tokio::test]
+async fn two_peers_on_as_store_with_cutover_restart_and_rollback_to_one() {
+    let mut fixture = Fixture::new();
+    let directory = fixture.keys._directory.path().to_path_buf();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key_file = directory.join("events-key");
+    fixture::private_file(&key_file, &[11; 32]);
+    let key = xmsg_mcp_gateway::event_store::EventKey::load(&key_file).unwrap();
+
+    let mut second_binding = fixture.binding.clone();
+    second_binding.service = "peer-b".into();
+    second_binding.subject = "user-b".into();
+    second_binding.hosted_client = "client-b".into();
+
+    {
+        let mut store = Store::open(&fixture.store_file).unwrap();
+        store.migrate_profiles().unwrap();
+        store.migrate_custody().unwrap();
+        store.migrate_outbound().unwrap();
+        store.migrate_events(&key).unwrap();
+        store.migrate_retirement().unwrap();
+        store.migrate_outbound_owner().unwrap();
+        store.migrate_authorization_server().unwrap();
+        store.enroll("grant-b", &second_binding).unwrap();
+        store.set_enabled("grant-b", 1, true).unwrap();
+    }
+
+    let reg_a = directory.join("register-a.sock");
+    let agent_a = directory.join("agent-a.sock");
+    let reg_b = directory.join("register-b.sock");
+    let agent_b = directory.join("agent-b.sock");
+    let deliveries_a = Arc::new(Mutex::new(vec![json!({
+        "action": "deliver",
+        "messageId": "up-a-1",
+        "fromName": "sender",
+        "text": "hello peer a",
+        "envelope": "env",
+        "origin": {"id": null, "service": "sender", "node": "bus"},
+        "inReplyTo": null
+    })]));
+    let acked_a = Arc::new(Mutex::new(Vec::new()));
+    let deliveries_b = Arc::new(Mutex::new(vec![json!({
+        "action": "deliver",
+        "messageId": "up-b-1",
+        "fromName": "sender",
+        "text": "hello peer b",
+        "envelope": "env",
+        "origin": {"id": null, "service": "sender", "node": "bus"},
+        "inReplyTo": null
+    })]));
+    let acked_b = Arc::new(Mutex::new(Vec::new()));
+
+    let reg_a_task = spawn_mock_register_socket_with_deliveries(
+        &reg_a,
+        "gateway",
+        deliveries_a.clone(),
+        acked_a.clone(),
+    );
+    let reg_b_task = spawn_mock_register_socket_with_deliveries(
+        &reg_b,
+        "peer-b",
+        deliveries_b.clone(),
+        acked_b.clone(),
+    );
+    let agent_a_task = spawn_mock_agent_socket(&agent_a);
+    let agent_b_task = spawn_mock_agent_socket(&agent_b);
+
+    let mut profile_a = fixture.config["verifier"].clone();
+    profile_a["opaque_default"] = json!(true);
+    profile_a["required_scopes"] = json!(["identity:read", "events:subscribe"]);
+    let mut profile_b = fixture.config["verifier"].clone();
+    profile_b["service"] = json!(second_binding.service);
+    profile_b["issuer"] = json!(second_binding.issuer);
+    profile_b["subject"] = json!(second_binding.subject);
+    profile_b["hosted_client"] = json!(second_binding.hosted_client);
+    profile_b["required_scopes"] = json!(["identity:read", "events:subscribe"]);
+
+    fixture.config.as_object_mut().unwrap().remove("verifier");
+    fixture.config["verifier_profiles"] = json!([profile_a.clone(), profile_b]);
+    fixture.config["request_timeout_ms"] = json!(60000);
+    fixture.config["events"] = json!({
+        "grants": ["grant", "grant-b"],
+        "key_file": key_file,
+        "dispatch_timeout_ms": 13000
+    });
+    fixture.config["messaging"] = json!({
+        "peers": [
+            xmsg_peer_config("gateway", &reg_a, &agent_a),
+            xmsg_peer_config("peer-b", &reg_b, &agent_b)
+        ],
+        "manifest": {
+            "reply_ttl_secs": 604800,
+            "idempotency_ttl_secs": 604800,
+            "svc_queue_cap": 1000,
+            "dedup_lifetime_secs": 604800,
+            "max_framed_bytes": 65536
+        },
+        "result_recovery_secs": 604800,
+        "submission_timeout_ms": 1000,
+        "max_reservations": 100,
+        "max_retained_bytes": 1048576
+    });
+
+    let token_b = {
+        let mut tokens = fixture.tokens.lock().unwrap();
+        tokens.get_mut("good-token").unwrap()["scope"] = json!("identity:read events:subscribe");
+        let mut claims = tokens["good-token"].clone();
+        claims["iss"] = json!(second_binding.issuer);
+        claims["sub"] = json!(second_binding.subject);
+        claims["client_id"] = json!(second_binding.hosted_client);
+        claims["scope"] = json!("identity:read events:subscribe");
+        let token = format!(
+            "e30.{}.signature",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        tokens.insert(token.clone(), claims);
+        token
+    };
+    std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
+
+    // 1. Both peers on AS-migrated store without cutover: each receives its first message and stays available.
+    let serving = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if acked_a.lock().unwrap().as_slice() == ["up-a-1"]
+                && acked_b.lock().unwrap().as_slice() == ["up-b-1"]
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("both peers must receive and ack their first message");
+
+    let (status_a, inbox_a, _) = request(
+        &serving,
+        "good-token",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xmsg_inbox","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(status_a, StatusCode::OK);
+    assert_eq!(
+        inbox_a["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let (status_b, inbox_b, _) = request(
+        &serving,
+        &token_b,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"xmsg_inbox","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(status_b, StatusCode::OK);
+    assert_eq!(
+        inbox_b["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(serving);
+
+    // 2. Record a cutover marker for gateway (`grant -> grant-a2`) and restart with BOTH peers.
+    {
+        let mut store = Store::open(&fixture.store_file).unwrap();
+        store.set_enabled("grant", 2, false).unwrap();
+        store.enroll("grant-a2", &fixture.binding).unwrap();
+        store.set_enabled("grant-a2", 1, true).unwrap();
+    }
+    {
+        let conn = rusqlite::Connection::open(&fixture.store_file).unwrap();
+        conn.execute(
+            "INSERT INTO events_cutover(from_grant, to_grant, at, operator, reason, abandoned)
+             VALUES('grant', 'grant-a2', 1000, 'op', 'rotate', 0)",
+            [],
+        )
+        .unwrap();
+    }
+    fixture.config["events"]["grants"] = json!(["grant-a2", "grant-b"]);
+    std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
+
+    let serving_cutover = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+    let (status_b2, inbox_b2, _) = request(
+        &serving_cutover,
+        &token_b,
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"xmsg_inbox","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(status_b2, StatusCode::OK);
+    assert_eq!(
+        inbox_b2["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(serving_cutover);
+
+    // 3. Roll back events and messaging to ONE peer (`grant-a2` only): startup succeeds, peer-b's rows stay ignored and unattributed.
+    fixture.config["events"] = json!({
+        "grant_id": "grant-a2",
+        "key_file": key_file,
+        "dispatch_timeout_ms": 13000
+    });
+    fixture.config["messaging"]["peers"] = json!([]);
+    fixture.config["messaging"]
+        .as_object_mut()
+        .unwrap()
+        .remove("peers");
+    fixture.config["messaging"]["xmsg"] = xmsg_peer_config("gateway", &reg_a, &agent_a);
+    std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
+
+    let serving_one = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+    let (status_one, inbox_one, _) = request(
+        &serving_one,
+        "good-token",
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"xmsg_inbox","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(status_one, StatusCode::OK);
+    assert!(!inbox_one.to_string().contains("up-b-1"));
 
     reg_a_task.abort();
     reg_b_task.abort();

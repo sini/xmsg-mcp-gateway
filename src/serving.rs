@@ -203,17 +203,22 @@ pub(crate) struct PeerSession {
 
 struct Messaging {
     sessions: std::collections::BTreeMap<String, PeerSession>,
+    single_peer: bool,
     custody_limits: crate::custody::Limits,
     context_mask: Vec<outbound::ContextField>,
     limits: outbound::Limits,
     attachments_enabled: bool,
-    per_peer_max_reservations: Option<i64>,
-    per_peer_max_retained_bytes: Option<i64>,
+    peer_storage_cap: outbound::PeerStorageCap,
 }
 
 impl Messaging {
     fn resolve_peer_session(&self, identity: &VerifiedIdentity) -> Option<&PeerSession> {
-        self.sessions.get(identity.service())
+        if let Some(peer) = self.sessions.get(identity.service()) {
+            return Some(peer);
+        }
+        (self.single_peer && self.sessions.len() == 1)
+            .then(|| self.sessions.values().next())
+            .flatten()
     }
 
     #[cfg(test)]
@@ -384,10 +389,8 @@ pub(crate) fn validate_events_profile(
     verifier: &Verifier,
     grant_id: &str,
 ) -> Result<(), ConfigurationError> {
-    if store
-        .selected_cutover_grant()
+    if !crate::custody::cutover_matches(&store.connection, grant_id)
         .map_err(|_| ConfigurationError)?
-        .is_some_and(|id| id != grant_id)
     {
         return Err(ConfigurationError);
     }
@@ -606,16 +609,11 @@ impl Serving {
             None => store
                 .validate_cutover_selection(None)
                 .map_err(|_| ConfigurationError)?,
-            Some([single]) => store
-                .validate_cutover_selection(Some(single.as_str()))
-                .map_err(|_| ConfigurationError)?,
-            Some(_) => {
-                if store
-                    .selected_cutover_grant()
-                    .map_err(|_| ConfigurationError)?
-                    .is_some()
-                {
-                    return Err(ConfigurationError.into());
+            Some(ids) => {
+                for gid in ids {
+                    store
+                        .validate_cutover_selection(Some(gid.as_str()))
+                        .map_err(|_| ConfigurationError)?;
                 }
             }
         }
@@ -698,6 +696,7 @@ impl Serving {
         let mut event_workers = Vec::new();
         let mut attachment_metadata_for_diagnostic = None;
         let messaging = if let Some(messaging) = config.messaging {
+            let single_peer = messaging.xmsg.is_some() && messaging.peers.is_empty();
             let mut xmsg_configs = Vec::new();
             if let Some(xmsg) = messaging.xmsg {
                 xmsg_configs.push(xmsg);
@@ -838,6 +837,7 @@ impl Serving {
             attachment_metadata_for_diagnostic = Some(attachment_metadata);
             Some(Messaging {
                 sessions,
+                single_peer,
                 custody_limits: config
                     .events
                     .as_ref()
@@ -846,8 +846,10 @@ impl Serving {
                 context_mask: messaging.context_mask,
                 limits,
                 attachments_enabled: any_attachments_enabled,
-                per_peer_max_reservations: messaging.per_peer_max_reservations,
-                per_peer_max_retained_bytes: messaging.per_peer_max_retained_bytes,
+                peer_storage_cap: outbound::PeerStorageCap {
+                    max_reservations: messaging.per_peer_max_reservations,
+                    max_retained_bytes: messaging.per_peer_max_retained_bytes,
+                },
             })
         } else {
             None
@@ -1611,15 +1613,6 @@ async fn broker_call(
             return tool_unavailable(&id, true);
         }
     };
-    if let Err(outbound::Error::Capacity) = outbound::check_peer_capacity(
-        &store,
-        snapshot.endpoint.sender(),
-        messaging.per_peer_max_reservations,
-        messaging.per_peer_max_retained_bytes,
-        request.text.len(),
-    ) {
-        return peer_capacity_refusal(&id, operation, "peer_storage_limit");
-    }
     let (send, receive) = tokio::sync::oneshot::channel();
     let task_app = app.clone();
     let subscriber = tracing::dispatcher::get_default(Clone::clone);
@@ -1629,7 +1622,7 @@ async fn broker_call(
             let messaging=task_app.messaging.as_ref().ok_or(outbound::Error::Configuration)?;
             let events=task_app.resolve_peer_events(context.identity(),context.authority()).ok_or(outbound::Error::Configuration)?;
             let request_id=request.request_id.as_str().to_owned();
-            let result=outbound::dispatch_selected(&mut store,&snapshot.endpoint,&task_app.verifier,&context,&snapshot.bus,&outbound::Request::Send(request),&messaging.limits,&events.selected_grant).await?;
+            let result=outbound::dispatch_selected_bounded(&mut store,&snapshot.endpoint,&task_app.verifier,&context,&snapshot.bus,&outbound::Request::Send(request),&messaging.limits,messaging.peer_storage_cap,&events.selected_grant).await?;
             let (state,receipt)=match result {
                 Outcome::Confirmed(receipt)=>("pending",Some(receipt)),
                 Outcome::Pending=>("pending",None),
@@ -1688,7 +1681,7 @@ async fn broker_call(
         Ok(Ok(Err((_, outbound::Error::Oversized)))) => {
             rpc_error(&id, -32602, "complete outbound text exceeds bound")
         }
-        Ok(Ok(Err((_, outbound::Error::Capacity)))) => {
+        Ok(Ok(Err((_, outbound::Error::PeerCapacity)))) => {
             peer_capacity_refusal(&id, operation, "peer_storage_limit")
         }
         Ok(Ok(Err((true, _)))) => pending_response(&pending),
@@ -1745,19 +1738,6 @@ async fn messaging_call(
             return tool_unavailable(&id, true);
         }
     };
-    let prospective_bytes = match &request {
-        outbound::Request::Send(args) => args.text.len(),
-        outbound::Request::Reply(args) => args.text.len(),
-    };
-    if let Err(outbound::Error::Capacity) = outbound::check_peer_capacity(
-        &store,
-        snapshot.endpoint.sender(),
-        messaging.per_peer_max_reservations,
-        messaging.per_peer_max_retained_bytes,
-        prospective_bytes,
-    ) {
-        return peer_capacity_refusal(&id, operation, "peer_storage_limit");
-    }
     tracing::info!(target: "gateway_dispatch", operation, "dispatch");
     let (send, receive) = tokio::sync::oneshot::channel();
     let task_app = app.clone();
@@ -1769,7 +1749,7 @@ async fn messaging_call(
                 .messaging
                 .as_ref()
                 .ok_or(outbound::Error::Configuration)?;
-            outbound::dispatch_verified(
+            outbound::dispatch_verified_bounded(
                 &mut store,
                 &snapshot.endpoint,
                 &task_app.verifier,
@@ -1777,6 +1757,7 @@ async fn messaging_call(
                 &snapshot.bus,
                 &request,
                 &messaging.limits,
+                messaging.peer_storage_cap,
             )
             .await
         }
@@ -1844,7 +1825,7 @@ async fn messaging_call(
         Err(outbound::Error::Oversized) => {
             rpc_error(&id, -32602, "complete outbound text exceeds bound")
         }
-        Err(outbound::Error::Capacity) => {
+        Err(outbound::Error::PeerCapacity) => {
             peer_capacity_refusal(&id, operation, "peer_storage_limit")
         }
         Err(_) => tool_unavailable(&id, true),
