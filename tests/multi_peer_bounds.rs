@@ -473,3 +473,187 @@ async fn registration_caps_and_zero_peer_bounds_are_refused() {
 
     reg_task.abort();
 }
+
+fn spawn_backpressure_register_socket(
+    socket: &Path,
+    service: &str,
+    pending: Arc<std::sync::Mutex<std::collections::VecDeque<Value>>>,
+    acked: Arc<std::sync::Mutex<Vec<String>>>,
+) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::UnixListener::bind(socket).unwrap();
+    std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let address = format!("{service}@bus");
+    tokio::spawn(async move {
+        let mut connections = tokio::task::JoinSet::new();
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let address = address.clone();
+            let pending = pending.clone();
+            let acked = acked.clone();
+            connections.spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let ready = json!({
+                    "status": "ok",
+                    "address": address,
+                    "node": "bus",
+                    "reply_ttl_secs": 604800,
+                    "idempotency_ttl_secs": 604800,
+                    "svc_queue_cap": 1000,
+                    "max_body_bytes": 65536
+                });
+                stream
+                    .get_mut()
+                    .write_all(format!("{ready}\n").as_bytes())
+                    .await
+                    .unwrap();
+                loop {
+                    line.clear();
+                    if stream.read_line(&mut line).await.unwrap() == 0 {
+                        break;
+                    }
+                    let req: Value = serde_json::from_str(line.trim()).unwrap();
+                    if req.get("action").and_then(|v| v.as_str()) == Some("ack") {
+                        if let Some(id) = req.get("messageId").and_then(|v| v.as_str()) {
+                            acked.lock().unwrap().push(id.to_owned());
+                        }
+                        stream
+                            .get_mut()
+                            .write_all(b"{\"status\":\"ok\"}\n")
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    let next = pending.lock().unwrap().pop_front();
+                    if let Some(delivery) = next {
+                        stream
+                            .get_mut()
+                            .write_all(format!("{delivery}\n").as_bytes())
+                            .await
+                            .unwrap();
+                    } else {
+                        stream
+                            .get_mut()
+                            .write_all(b"{\"action\":\"timeout\"}\n")
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+        }
+    })
+}
+
+#[tokio::test]
+async fn per_peer_custody_cap_applies_backpressure_and_delivers_after_capacity_frees() {
+    let mut fixture = Fixture::new();
+    let directory = fixture.keys._directory.path().to_path_buf();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key_file = directory.join("events-key");
+    {
+        let mut store = Store::open(&fixture.store_file).unwrap();
+        migrate_all(&mut store, &key_file);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    {
+        let connection = rusqlite::Connection::open(&fixture.store_file).unwrap();
+        connection
+            .execute(
+                "INSERT INTO custody_items(
+                    bus, upstream_id, event_id, grant_id, grant_revision,
+                    mailbox, owner, origin, text, envelope, in_reply_to,
+                    fingerprint, received_at, expires_at, held
+                ) VALUES('bus', 'up-full-1', 'evt-full-1', 'grant', 1, 'gateway@bus', 'owner', '\"sender@bus\"', 'existing', NULL, NULL, 'fp-full-1', ?1, ?2, 1)",
+                rusqlite::params![now, now + 3600],
+            )
+            .unwrap();
+    }
+
+    let reg_sock = directory.join("register-bp.sock");
+    let agent_sock = directory.join("agent-bp.sock");
+    let pending = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+        json!({
+            "action": "deliver",
+            "messageId": "up-backpressure-2",
+            "fromName": "sender",
+            "text": "queued while full",
+            "envelope": "env",
+            "origin": {"id": null, "service": "sender", "node": "bus"},
+            "inReplyTo": null
+        }),
+    ])));
+    let acked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reg_task =
+        spawn_backpressure_register_socket(&reg_sock, "gateway", pending.clone(), acked.clone());
+    let agent_task = spawn_controllable_agent_socket(&agent_sock, None);
+
+    fixture.config["request_timeout_ms"] = json!(60000);
+    fixture.config["events"] = json!({
+        "grant_id": "grant",
+        "key_file": key_file,
+        "dispatch_timeout_ms": 13000,
+        "per_peer_max_items": 1
+    });
+    fixture.config["messaging"] = json!({
+        "xmsg": xmsg_peer_config("gateway", &reg_sock, &agent_sock),
+        "manifest": {
+            "reply_ttl_secs": 604800,
+            "idempotency_ttl_secs": 604800,
+            "svc_queue_cap": 1000,
+            "dedup_lifetime_secs": 604800,
+            "max_framed_bytes": 65536
+        },
+        "result_recovery_secs": 604800,
+        "submission_timeout_ms": 5000,
+        "max_reservations": 100,
+        "max_retained_bytes": 1048576
+    });
+    fixture.config["verifier"]["required_scopes"] = json!(["identity:read", "events:subscribe"]);
+    std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
+
+    let _serving = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+
+    // While at capacity, Session must NOT poll/ack up-backpressure-2, and evt-full-1 stays intact.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(pending.lock().unwrap().len(), 1);
+    assert!(acked.lock().unwrap().is_empty());
+
+    // Free capacity by removing evt-full-1; Session then polls, accepts, and acks up-backpressure-2.
+    {
+        let connection = rusqlite::Connection::open(&fixture.store_file).unwrap();
+        connection
+            .execute("DELETE FROM custody_items WHERE event_id='evt-full-1'", [])
+            .unwrap();
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if acked.lock().unwrap().as_slice() == ["up-backpressure-2"] {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("queued message was not delivered and acked after capacity freed");
+
+    {
+        let connection = rusqlite::Connection::open(&fixture.store_file).unwrap();
+        let stored: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM custody_items WHERE upstream_id='up-backpressure-2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, 1);
+    }
+
+    reg_task.abort();
+    agent_task.abort();
+}
