@@ -219,8 +219,8 @@ CASES = [
     (
         "startup-timeout",
         "src/serving.rs",
-        "if attachments_enabled && messaging.xmsg.operation_timeout_ms <= 11_000 {",
-        "if false && attachments_enabled && messaging.xmsg.operation_timeout_ms <= 11_000 {",
+        "if peer_attachments_enabled && xmsg.operation_timeout_ms <= 11_000 {",
+        "if false && peer_attachments_enabled && xmsg.operation_timeout_ms <= 11_000 {",
         "attachments_rpc",
         STARTUP,
         "attachment startup accepted an operation budget no longer than 11 seconds",

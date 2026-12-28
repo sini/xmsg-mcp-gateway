@@ -1236,7 +1236,7 @@
         "^read\\-post\\-authority: GREEN baseline / RED intended / GREEN restored$",
         "^upload\\-geometry: GREEN baseline / RED intended / GREEN restored$"
       ],
-      "script_sha256": "0836d21c2fc3cc12d2f11dff3e8dda9a663bd80067fde6ff2d5fadfed64d9abd"
+      "script_sha256": "562601c01d4710f5ea59b06afea32a280afbdf3167c479124aeb5d277139208b"
     },
     {
       "id": "authorization_server",
