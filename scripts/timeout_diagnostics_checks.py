@@ -70,6 +70,7 @@ def require_diagnostic(result, fixture, identity, *, summary):
 
 def write_fixture(fixture, identity, summary):
     text = f"#!{sys.executable}\nimport json, os, subprocess, sys, time\n"
+    text += "if sys.argv[1:] == ['--warmup']: raise SystemExit(0)\n"
     if summary:
         text += "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
         text += "pid = child.pid\n"
@@ -191,6 +192,9 @@ def main():
             fixture = root / f"{arm}.fixture"
             identity = root / f"{arm}.identity"
             write_fixture(fixture, identity, summary)
+            subprocess.run([str(fixture), "--warmup"], check=True, timeout=5)
+            assert not identity.exists(), "warmup wrote identity file"
+            assert not identity.with_suffix(".tmp").exists(), "warmup wrote staging file"
             variant = root / f"{arm}.py"
             variant.write_text(text)
             marker = f"timeout-diagnostics-executed:{nonce}:{arm}"
