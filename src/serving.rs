@@ -1307,6 +1307,7 @@ fn peer_capacity_refusal(id: &Value, operation: &'static str, reason: &'static s
                 "code": -32004,
                 "message": "Peer capacity exhausted",
                 "data": {
+                    "submitted": false,
                     "retryable": true,
                     "reason": reason,
                     "operation": operation

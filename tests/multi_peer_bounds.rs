@@ -321,6 +321,7 @@ async fn per_peer_concurrency_cap_returns_retry_after_without_starving_other_pee
     let body_bytes = to_bytes(refused.into_body(), 65536).await.unwrap();
     let body: Value = serde_json::from_slice(&body_bytes).unwrap();
     assert_eq!(body["error"]["code"], -32004);
+    assert_eq!(body["error"]["data"]["submitted"], json!(false));
     assert_eq!(body["error"]["data"]["retryable"], json!(true));
     assert_eq!(
         body["error"]["data"]["reason"],
@@ -418,6 +419,7 @@ async fn per_peer_storage_caps_refuse_new_intake_without_eviction_or_cross_peer_
     assert_eq!(retry_after_a.as_deref(), Some("1"));
     let body_a: Value = serde_json::from_slice(&body_a_bytes).unwrap();
     assert_eq!(body_a["error"]["code"], -32004);
+    assert_eq!(body_a["error"]["data"]["submitted"], json!(false));
     assert_eq!(body_a["error"]["data"]["retryable"], json!(true));
     assert_eq!(
         body_a["error"]["data"]["reason"],

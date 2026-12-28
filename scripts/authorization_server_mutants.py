@@ -337,7 +337,7 @@ CASES += [
         "cutover_acceptance_defers_old_scope_without_ack_then_accepts_same_delivery_on_new_scope",
         Edit(
             STORE,
-            "Some(expected) != selected",
+            "!crate::custody::cutover_matches(&self.connection, grant)?",
             "false",
             "fn validate_cutover_selection(",
             "fn selected_cutover_grant(",

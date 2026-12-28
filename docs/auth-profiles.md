@@ -2,7 +2,7 @@
 
 Planned, not yet released. Multiple verifier profiles let one canonical MCP resource accept separately configured OAuth integrations or retain an old issuer during a cutover. With `messaging.xmsg` alone they share one xmsg service address and mailbox; when paired with `messaging.peers`, each configured peer `service` gets its own `Session` bound by `VerifiedIdentity::service()` before any read or effect, and unmapped principals are refused (`403 Forbidden`).
 
-The existing `verifier` object remains supported, including opaque access tokens. For explicit profiles use `verifier_profiles` instead; configure exactly one form. Each entry has the existing verifier fields plus optional `opaque_default` (false by default). The collection is bounded to 16 entries. Keep one service and canonical resource across all entries. Each exact `(issuer, hosted_client, audience)` selects one profile; omitted audience means the canonical resource. Subject, scopes, introspection endpoint, credential file, certificate and provider-address restrictions remain specific to that entry. Duplicate selection keys and duplicate grant bindings are refused.
+The existing `verifier` object remains supported, including opaque access tokens. For explicit profiles use `verifier_profiles` instead; configure exactly one form. Each entry has the existing verifier fields plus optional `opaque_default` (false by default). The collection is bounded to 16 entries. Keep one canonical resource across all entries; single-peer `messaging.xmsg` shares one xmsg service, while multi-peer `messaging.peers` binds each distinct `service` to its own `Session`. Each exact `(issuer, hosted_client, audience)` selects one profile; omitted audience means the canonical resource. Subject, scopes, introspection endpoint, credential file, certificate and provider-address restrictions remain specific to that entry. Duplicate selection keys and duplicate grant bindings are refused.
 
 ## Selection and authority
 
@@ -61,7 +61,7 @@ Grant coexistence requires the explicit `migrate-profiles --if-needed` store mig
 4. Moving Events to the new grant is an explicit owner action: update `events.grant_id` in the owner configuration and use the normal owner-run restart/cutover procedure. The new client must establish its own authenticated subscription; verify its wake and mailbox read before retiring the old connection. Existing grant-bound custody is not automatically transferred by changing this field.
 5. After the owner verifies the transition, disable the old grant. Retain its verifier entry while its historical grant row remains in the store: startup validates disabled bindings too. Removing that profile and history requires a separately supported owner procedure; this change adds no deletion or retirement command. Rollback retains the old profile/grant and explicitly restores Events selection if it moved.
 
-No deploy, token mint, credential movement or automatic Events transfer is performed by enabling this feature. Multiple profiles still share process capacity and one xmsg service.
+No deploy, token mint, credential movement or automatic Events transfer is performed by enabling this feature. Multiple profiles still share process capacity, and with `messaging.xmsg` share one xmsg service.
 
 ## Planned local authorization profile
 

@@ -1826,7 +1826,7 @@ mod cutover_isolation_tests {
 
     #[test]
     fn capacity_after_cutover_isolates_services_and_matches_single_peer() {
-        let (_dir, store, _binding_a, _binding_b) = as_store_with_peers();
+        let (_dir, mut store, _binding_a, _binding_b) = as_store_with_peers();
         let limits = Limits::default();
 
         // Seed 1 row on grant-a1 (will be retired by a1 -> a2) and 1 row on grant-b1 (peer-b).
@@ -1885,6 +1885,48 @@ mod cutover_isolation_tests {
         let with_a2 = capacity_after_cutover(&store.connection, &limits, false, None).unwrap();
         assert_eq!(with_a2.active_rows, 2);
         assert_eq!(with_a2.retired_rows, 1);
+
+        // Case: A is cut over (a1 -> a2) and rolled back (a2 -> a1), then B is cut over (b0 -> b1).
+        // Seed one more row on grant-a2 and one on grant-b0 (replacing b1's row as b0 -> b1).
+        store.enroll("grant-b0", &_binding_b).unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO custody_items(bus,upstream_id,event_id,grant_id,grant_revision,mailbox,owner,origin,text,envelope,fingerprint,received_at,expires_at,held)
+                 VALUES('bus', 'evt-a2-2', 'evt-a2-2', 'grant-a2', 1, 'peer-a@bus', 'owner', '{}', 'hi', NULL, 'evt-a2-2', 3, 999999, 1)",
+                [],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO custody_items(bus,upstream_id,event_id,grant_id,grant_revision,mailbox,owner,origin,text,envelope,fingerprint,received_at,expires_at,held)
+                 VALUES('bus', 'evt-b0', 'evt-b0', 'grant-b0', 1, 'peer-b@bus', 'owner', '{}', 'hi', NULL, 'evt-b0', 4, 999999, 1)",
+                [],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO events_cutover(from_grant, to_grant, at, operator, reason, abandoned)
+                 VALUES('grant-a2', 'grant-a1', 101, 'op', 'rollback', 0)",
+                [],
+            )
+            .unwrap();
+        store
+            .connection
+            .execute(
+                "INSERT INTO events_cutover(from_grant, to_grant, at, operator, reason, abandoned)
+                 VALUES('grant-b0', 'grant-b1', 102, 'op', 'rotate-b', 0)",
+                [],
+            )
+            .unwrap();
+        // Rows: grant-a1 (active), grant-a2 x2 (retired), grant-b0 (retired), grant-b1 (active) => 2 active, 3 retired.
+        // (Global latest-marker query would miscount grant-a1 as retired -> 1 active, 4 retired.)
+        let rollback_then_b =
+            capacity_after_cutover(&store.connection, &limits, false, None).unwrap();
+        assert_eq!(rollback_then_b.active_rows, 2);
+        assert_eq!(rollback_then_b.retired_rows, 3);
     }
 
     #[test]
