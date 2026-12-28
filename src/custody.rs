@@ -645,6 +645,31 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn peer_at_capacity(
+        &self,
+        bus: &str,
+        mailbox: &str,
+        max_items: Option<i64>,
+        max_bytes: Option<i64>,
+    ) -> Result<bool, Error> {
+        if max_items.is_none() && max_bytes.is_none() {
+            return Ok(false);
+        }
+        let attachments_ready = crate::attachment_store::ready(&self.connection)?;
+        let bytes_expr = if attachments_ready {
+            "COALESCE(SUM(COALESCE(length(CAST(text AS BLOB)),0)+length(CAST(envelope AS BLOB))+length(CAST(origin AS BLOB))+COALESCE(length(CAST(in_reply_to AS BLOB)),0)+length(CAST(attachments AS BLOB))),0)"
+        } else {
+            "COALESCE(SUM(COALESCE(length(CAST(text AS BLOB)),0)+length(CAST(envelope AS BLOB))+length(CAST(origin AS BLOB))+COALESCE(length(CAST(in_reply_to AS BLOB)),0)),0)"
+        };
+        let sql = format!(
+            "SELECT COUNT(*), {bytes_expr} FROM custody_items WHERE bus = ?1 AND mailbox = ?2 AND held = 1"
+        );
+        let (rows, bytes): (i64, i64) =
+            self.connection
+                .query_row(&sql, params![bus, mailbox], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(max_items.is_some_and(|cap| rows >= cap) || max_bytes.is_some_and(|cap| bytes >= cap))
+    }
+
     pub fn accept_delivery(
         &mut self,
         scope: &Scope,

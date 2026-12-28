@@ -841,6 +841,35 @@ pub enum Outcome {
     Confirmed(Receipt),
 }
 
+pub(crate) fn check_peer_capacity(
+    store: &Store,
+    sender: &str,
+    max_reservations: Option<i64>,
+    max_retained_bytes: Option<i64>,
+    prospective_bytes: usize,
+) -> Result<(), Error> {
+    if max_reservations.is_none() && max_retained_bytes.is_none() {
+        return Ok(());
+    }
+    let attachments_ready = crate::attachment_store::ready(&store.connection)?;
+    let size_sql = if attachments_ready {
+        "SELECT COUNT(*), COALESCE(SUM(length(CAST(framed_text AS BLOB))+length(CAST(attachments AS BLOB))),0) FROM outbound_reservations WHERE sender = ?1"
+    } else {
+        "SELECT COUNT(*), COALESCE(SUM(length(CAST(framed_text AS BLOB))),0) FROM outbound_reservations WHERE sender = ?1"
+    };
+    let (count, bytes): (i64, i64) = store
+        .connection
+        .query_row(size_sql, [sender], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if max_reservations.is_some_and(|cap| count >= cap)
+        || max_retained_bytes.is_some_and(|cap| {
+            bytes.saturating_add(i64::try_from(prospective_bytes).unwrap_or(i64::MAX)) > cap
+        })
+    {
+        return Err(Error::Capacity);
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Limits {
     pub dedup_lifetime_secs: i64,

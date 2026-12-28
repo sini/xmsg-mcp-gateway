@@ -125,6 +125,10 @@ struct EventsConfiguration {
     dispatch_timeout_ms: u64,
     #[serde(default = "default_custody_capacity_log_interval_secs")]
     custody_capacity_log_interval_secs: u64,
+    #[serde(default)]
+    per_peer_max_items: Option<i64>,
+    #[serde(default)]
+    per_peer_max_bytes: Option<i64>,
 }
 
 impl EventsConfiguration {
@@ -171,7 +175,15 @@ struct MessagingConfiguration {
     result_recovery_secs: i64,
     max_reservations: i64,
     max_retained_bytes: i64,
+    #[serde(default)]
+    per_peer_max_in_flight: Option<usize>,
+    #[serde(default)]
+    per_peer_max_reservations: Option<i64>,
+    #[serde(default)]
+    per_peer_max_retained_bytes: Option<i64>,
 }
+
+const DEFAULT_PER_PEER_MAX_IN_FLIGHT: usize = 32;
 
 fn default_result_recovery_secs() -> i64 {
     86_400
@@ -186,6 +198,7 @@ fn present_messaging<'de, D: serde::Deserializer<'de>>(
 pub(crate) struct PeerSession {
     pub(crate) session: session::Session,
     pub(crate) attachments_enabled: bool,
+    pub(crate) in_flight: Arc<tokio::sync::Semaphore>,
 }
 
 struct Messaging {
@@ -194,6 +207,8 @@ struct Messaging {
     context_mask: Vec<outbound::ContextField>,
     limits: outbound::Limits,
     attachments_enabled: bool,
+    per_peer_max_reservations: Option<i64>,
+    per_peer_max_retained_bytes: Option<i64>,
 }
 
 impl Messaging {
@@ -640,6 +655,11 @@ impl Serving {
                 .custody_limits
                 .validate()
                 .map_err(|_| ConfigurationError)?;
+            if configuration.per_peer_max_items.is_some_and(|v| v <= 0)
+                || configuration.per_peer_max_bytes.is_some_and(|v| v <= 0)
+            {
+                return Err(ConfigurationError.into());
+            }
             let key = crate::event_store::EventKey::load(&configuration.key_file)
                 .map_err(|_| ConfigurationError)?;
             store
@@ -719,6 +739,19 @@ impl Serving {
                 max_retained_bytes: messaging.max_retained_bytes,
             };
             limits.validate().map_err(StartupError::Store)?;
+            let per_peer_max_in_flight = messaging
+                .per_peer_max_in_flight
+                .unwrap_or(DEFAULT_PER_PEER_MAX_IN_FLIGHT);
+            if per_peer_max_in_flight == 0 || per_peer_max_in_flight > Semaphore::MAX_PERMITS {
+                return Err(ConfigurationError.into());
+            }
+            if messaging.per_peer_max_reservations.is_some_and(|v| v <= 0)
+                || messaging
+                    .per_peer_max_retained_bytes
+                    .is_some_and(|v| v <= 0)
+            {
+                return Err(ConfigurationError.into());
+            }
             let store_wait_ms: i64 = store
                 .connection
                 .pragma_query_value(None, "busy_timeout", |row| row.get(0))
@@ -776,6 +809,8 @@ impl Serving {
                             capacity_log_interval: Duration::from_secs(
                                 configuration.custody_capacity_log_interval_secs,
                             ),
+                            per_peer_max_items: configuration.per_peer_max_items,
+                            per_peer_max_bytes: configuration.per_peer_max_bytes,
                         })
                 });
                 let service_name = xmsg.service.clone();
@@ -796,6 +831,7 @@ impl Serving {
                     PeerSession {
                         session,
                         attachments_enabled: peer_attachments_enabled,
+                        in_flight: Arc::new(Semaphore::new(per_peer_max_in_flight)),
                     },
                 );
             }
@@ -810,6 +846,8 @@ impl Serving {
                 context_mask: messaging.context_mask,
                 limits,
                 attachments_enabled: any_attachments_enabled,
+                per_peer_max_reservations: messaging.per_peer_max_reservations,
+                per_peer_max_retained_bytes: messaging.per_peer_max_retained_bytes,
             })
         } else {
             None
@@ -1256,6 +1294,31 @@ fn tool_unavailable(id: &Value, pre_effect: bool) -> Response {
     )
 }
 
+fn peer_capacity_refusal(id: &Value, operation: &'static str, reason: &'static str) -> Response {
+    diagnostic::emit(operation, "unavailable", reason);
+    let mut response = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32004,
+                "message": "Peer capacity exhausted",
+                "data": {
+                    "retryable": true,
+                    "reason": reason,
+                    "operation": operation
+                }
+            }
+        })),
+    )
+        .into_response();
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+}
+
 #[derive(Clone)]
 struct PendingReply {
     operation: &'static str,
@@ -1445,7 +1508,7 @@ fn broker_permitted(
 ) -> bool {
     match (
         &app.broker,
-        app.resolve_peer_events(identity, grant),
+        app.events.get(identity.service()),
         &app.messaging,
     ) {
         (Some(config), Some(events), Some(_)) => config.permitted(
@@ -1534,6 +1597,9 @@ async fn broker_call(
         diagnostic::emit(operation, "denied", "unmapped_peer");
         return StatusCode::FORBIDDEN.into_response();
     };
+    let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
+        return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+    };
     let snapshot = match peer_session.session.snapshot() {
         Ok(s) => s,
         Err(error) => {
@@ -1545,6 +1611,15 @@ async fn broker_call(
             return tool_unavailable(&id, true);
         }
     };
+    if let Err(outbound::Error::Capacity) = outbound::check_peer_capacity(
+        &store,
+        snapshot.endpoint.sender(),
+        messaging.per_peer_max_reservations,
+        messaging.per_peer_max_retained_bytes,
+        request.text.len(),
+    ) {
+        return peer_capacity_refusal(&id, operation, "peer_storage_limit");
+    }
     let (send, receive) = tokio::sync::oneshot::channel();
     let task_app = app.clone();
     let subscriber = tracing::dispatcher::get_default(Clone::clone);
@@ -1613,6 +1688,9 @@ async fn broker_call(
         Ok(Ok(Err((_, outbound::Error::Oversized)))) => {
             rpc_error(&id, -32602, "complete outbound text exceeds bound")
         }
+        Ok(Ok(Err((_, outbound::Error::Capacity)))) => {
+            peer_capacity_refusal(&id, operation, "peer_storage_limit")
+        }
         Ok(Ok(Err((true, _)))) => pending_response(&pending),
         Ok(Ok(Err((false, _)))) => tool_unavailable(&id, true),
         _ => pending_response(&pending),
@@ -1653,6 +1731,9 @@ async fn messaging_call(
         diagnostic::emit(operation, "denied", "unmapped_peer");
         return StatusCode::FORBIDDEN.into_response();
     };
+    let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
+        return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+    };
     let snapshot = match peer_session.session.snapshot() {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -1664,6 +1745,19 @@ async fn messaging_call(
             return tool_unavailable(&id, true);
         }
     };
+    let prospective_bytes = match &request {
+        outbound::Request::Send(args) => args.text.len(),
+        outbound::Request::Reply(args) => args.text.len(),
+    };
+    if let Err(outbound::Error::Capacity) = outbound::check_peer_capacity(
+        &store,
+        snapshot.endpoint.sender(),
+        messaging.per_peer_max_reservations,
+        messaging.per_peer_max_retained_bytes,
+        prospective_bytes,
+    ) {
+        return peer_capacity_refusal(&id, operation, "peer_storage_limit");
+    }
     tracing::info!(target: "gateway_dispatch", operation, "dispatch");
     let (send, receive) = tokio::sync::oneshot::channel();
     let task_app = app.clone();
@@ -1749,6 +1843,9 @@ async fn messaging_call(
         Err(outbound::Error::Conflict) => rpc_error(&id, -32009, "request_id payload conflict"),
         Err(outbound::Error::Oversized) => {
             rpc_error(&id, -32602, "complete outbound text exceeds bound")
+        }
+        Err(outbound::Error::Capacity) => {
+            peer_capacity_refusal(&id, operation, "peer_storage_limit")
         }
         Err(_) => tool_unavailable(&id, true),
     }
@@ -2019,6 +2116,9 @@ async fn mcp_request(
                     diagnostic::emit(operation, "denied", "policy");
                     return StatusCode::FORBIDDEN.into_response();
                 };
+                let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
+                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+                };
                 let (bus, mailbox) = peer_session.session.custody_scope();
                 let (bus, mailbox) = (bus.to_owned(), mailbox.to_owned());
                 let request = if call.name == "xmsg_ack" {
@@ -2147,6 +2247,9 @@ async fn mcp_request(
                 if !app.events.is_empty() && app.resolve_peer_events(&identity, &grant).is_none() {
                     return StatusCode::FORBIDDEN.into_response();
                 }
+                let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
+                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+                };
                 let arguments =
                     match serde_json::from_value::<attachments::ReadArguments>(call.arguments) {
                         Ok(args) if args.validate() => args,
@@ -2204,6 +2307,9 @@ async fn mcp_request(
                     diagnostic::emit(operation, "denied", "unmapped_peer");
                     return StatusCode::FORBIDDEN.into_response();
                 };
+                let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
+                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+                };
                 let request = match call.name.as_str() {
                     "xmsg_inbox" => serde_json::from_value::<reads::InboxArguments>(call.arguments)
                         .map(reads::Request::Inbox),
@@ -2256,6 +2362,9 @@ async fn mcp_request(
                 let Some(peer_session) = messaging.resolve_peer_session(&identity) else {
                     diagnostic::emit(operation, "denied", "unmapped_peer");
                     return StatusCode::FORBIDDEN.into_response();
+                };
+                let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
+                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
                 };
                 let snapshot = match peer_session.session.snapshot() {
                     Ok(snapshot) => snapshot,
@@ -2338,6 +2447,9 @@ async fn mcp_request(
                     diagnostic::emit(operation, "denied", "unmapped_peer");
                     return StatusCode::FORBIDDEN.into_response();
                 };
+                let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
+                    return peer_capacity_refusal(&id, operation, "peer_concurrency_limit");
+                };
                 data["messaging_status"] = peer_session.session.status();
                 if let Some(events) = app.resolve_peer_events(&identity, &grant) {
                     let (bus, mailbox) = peer_session.session.custody_scope();
@@ -2374,6 +2486,9 @@ async fn mcp_request(
             };
             let Some(events) = app.resolve_peer_events(&identity, &grant) else {
                 return StatusCode::FORBIDDEN.into_response();
+            };
+            let Ok(_peer_permit) = peer_session.in_flight.try_acquire() else {
+                return peer_capacity_refusal(&id, "events", "peer_concurrency_limit");
             };
             let (bus, mailbox) = peer_session.session.custody_scope();
             let result = match rpc.method.as_str() {

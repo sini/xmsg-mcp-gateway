@@ -150,6 +150,8 @@ pub(crate) struct Ingress {
     pub(crate) grant_id: String,
     pub(crate) limits: custody::Limits,
     pub(crate) capacity_log_interval: Duration,
+    pub(crate) per_peer_max_items: Option<i64>,
+    pub(crate) per_peer_max_bytes: Option<i64>,
 }
 
 pub(crate) struct Session {
@@ -278,6 +280,7 @@ impl Session {
         registered.health().map_err(Error::Registration)?;
         let shutdown_bus = snapshot.bus.clone();
         let mailbox = snapshot.endpoint.sender().to_owned();
+        let owner_mailbox = mailbox.clone();
         let shutdown_file = file.clone();
         let observation_interval = observation_interval(manifest.reply_ttl_secs);
         let (publish, state) = watch::channel(State::Ready(snapshot));
@@ -324,7 +327,16 @@ impl Session {
                             };
                             match Store::open_for_dispatch(&file) {
                                 Ok(mut custody_store) => {
-                                    if custody_store.grant_enabled(&ingress.grant_id).unwrap_or(false) {
+                                    if custody_store.grant_enabled(&ingress.grant_id).unwrap_or(false)
+                                        && !custody_store
+                                            .peer_at_capacity(
+                                                &bus,
+                                                &owner_mailbox,
+                                                ingress.per_peer_max_items,
+                                                ingress.per_peer_max_bytes,
+                                            )
+                                            .unwrap_or(false)
+                                    {
                                         let received = tokio::select! {
                                             result = custody::receive_one(
                                                 &mut custody_store,
