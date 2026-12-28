@@ -977,6 +977,7 @@ async fn multi_peer_restart_resumes_valid_subscription_without_delay_from_expire
                     if !mock_write_reply(reader.get_mut(), &ready).await {
                         return;
                     }
+                    let mut inflight: Option<Value> = None;
                     loop {
                         line.clear();
                         if reader.read_line(&mut line).await.unwrap() == 0 {
@@ -984,15 +985,24 @@ async fn multi_peer_restart_resumes_valid_subscription_without_delay_from_expire
                         }
                         let req: Value = serde_json::from_str(&line).unwrap();
                         let reply = match req["action"].as_str().unwrap() {
-                            "poll" => p
-                                .lock()
-                                .unwrap()
-                                .pop_front()
-                                .unwrap_or_else(|| json!({"action":"timeout"})),
+                            "poll" => {
+                                if let Some(msg) = inflight.clone() {
+                                    msg
+                                } else if let Some(msg) = p.lock().unwrap().pop_front() {
+                                    inflight = Some(msg.clone());
+                                    msg
+                                } else {
+                                    json!({"action":"timeout"})
+                                }
+                            }
                             "ack" => {
-                                a.lock()
-                                    .unwrap()
-                                    .push(req["messageId"].as_str().unwrap().into());
+                                let id = req["messageId"].as_str().unwrap().to_owned();
+                                if inflight.as_ref().and_then(|m| m["messageId"].as_str())
+                                    == Some(id.as_str())
+                                {
+                                    inflight = None;
+                                }
+                                a.lock().unwrap().push(id);
                                 json!({"status":"ok"})
                             }
                             other => panic!("unexpected register action: {other}"),
@@ -1000,6 +1010,9 @@ async fn multi_peer_restart_resumes_valid_subscription_without_delay_from_expire
                         if !mock_write_reply(reader.get_mut(), &reply).await {
                             break;
                         }
+                    }
+                    if let Some(msg) = inflight.take() {
+                        p.lock().unwrap().push_front(msg);
                     }
                 });
             }
@@ -1118,6 +1131,15 @@ async fn multi_peer_restart_resumes_valid_subscription_without_delay_from_expire
         value["result"].clone()
     }
 
+    async fn stop_serving(serving: Serving) {
+        for worker in &serving.state.event_workers {
+            worker.shutdown().await;
+        }
+        for peer in serving.state.messaging.as_ref().unwrap().sessions.values() {
+            peer.session.shutdown().await.unwrap();
+        }
+    }
+
     let callback = http_callback::CallbackFixture::new(&crate::events_test_support::secret(4));
     let serving = Serving::from_owner_file_with_transport(
         &setup.provider.config_file,
@@ -1146,7 +1168,7 @@ async fn multi_peer_restart_resumes_valid_subscription_without_delay_from_expire
     }
 
     // Case 1: restart with both subscriptions valid -> each peer resumes and drains its queue in order.
-    drop(serving);
+    stop_serving(serving).await;
     for id in ["m-a-1", "m-a-2"] {
         bus_a.pending.lock().unwrap().push_back(json!({
             "action": "deliver", "messageId": id, "fromName": "x", "text": id,
@@ -1192,7 +1214,7 @@ async fn multi_peer_restart_resumes_valid_subscription_without_delay_from_expire
 
     // Case 2: peer-b's subscription is expired across restart; gateway's valid subscription
     // still drains promptly without delay, while peer-b waits until renewal.
-    drop(serving);
+    stop_serving(serving).await;
     setup
         .db()
         .execute(
@@ -1262,4 +1284,5 @@ async fn multi_peer_restart_resumes_valid_subscription_without_delay_from_expire
     .await
     .expect("renewed peer-b subscription should drain queued delivery");
     assert_eq!(delivered_for("peer-b@bus"), vec!["m-b-1", "m-b-2", "m-b-3"]);
+    stop_serving(serving).await;
 }
