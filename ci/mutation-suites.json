@@ -670,7 +670,7 @@
         "^transport mutant targets: GREEN baseline / RED intended$",
         "^transport mutant from: GREEN baseline / RED intended$"
       ],
-      "script_sha256": "39b7aab95a6531dbe09ba8e1f52fd41e3372d5d9f0f9caa0619709cd67e8f8f6"
+      "script_sha256": "02e16c50275f498b534595359c2748cccfae62b55a57621ae38c41169120c22b"
     },
     {
       "id": "custody",
