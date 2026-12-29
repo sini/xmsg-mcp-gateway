@@ -730,7 +730,8 @@ impl Serving {
         let mut attachment_metadata_for_diagnostic = None;
         let messaging = if let Some(messaging) = config.messaging {
             let has_peers = !messaging.peers.is_empty();
-            let single_peer = messaging.xmsg.is_some() && !has_peers;
+            let bindings = verifier.bindings();
+            let single_peer = messaging.xmsg.is_some() && !has_peers && bindings.len() == 1;
             let mut xmsg_configs = Vec::new();
             if let Some(xmsg) = messaging.xmsg {
                 xmsg_configs.push(xmsg);
@@ -752,11 +753,10 @@ impl Serving {
                 {
                     return Err(ConfigurationError.into());
                 }
-                if (has_peers || verifier.has_explicit_client_service())
-                    && verifier
-                        .local_services()
-                        .into_iter()
-                        .any(|service| !seen_services.contains(service))
+                if (has_peers || verifier.has_explicit_client_service() || bindings.len() > 1)
+                    && bindings
+                        .iter()
+                        .any(|binding| !seen_services.contains(binding.service.as_str()))
                 {
                     return Err(ConfigurationError.into());
                 }
@@ -2823,6 +2823,153 @@ mod recovery_configuration_tests {
         value["result_recovery_secs"] = serde_json::json!(172800);
         let explicit: MessagingConfiguration = serde_json::from_value(value).unwrap();
         assert_eq!(explicit.result_recovery_secs, 172800);
+    }
+
+    #[tokio::test]
+    async fn two_bindings_disable_single_peer_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store_file = dir.path().join("grants.db");
+        let secret_file = dir.path().join("secret");
+        let cert_file = dir.path().join("roots.pem");
+        let reg_sock = dir.path().join("register.sock");
+        let agent_sock = dir.path().join("agent.sock");
+        let config_file = dir.path().join("serving.json");
+
+        std::fs::write(&secret_file, b"introspect-secret").unwrap();
+        std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let cert = rcgen::generate_simple_self_signed(["127.0.0.1".into()]).unwrap();
+        std::fs::write(&cert_file, cert.cert.pem().as_bytes()).unwrap();
+        std::fs::set_permissions(&cert_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut store = Store::initialize(&store_file).unwrap();
+        store.migrate_profiles().unwrap();
+        for (id, iss, sub, client) in [
+            ("g1", "https://issuer-1.example", "s1", "c1"),
+            ("g2", "https://issuer-2.example", "s2", "c2"),
+        ] {
+            store
+                .enroll(
+                    id,
+                    &crate::grants::Binding {
+                        service: "gateway".into(),
+                        issuer: iss.into(),
+                        resource: "https://gateway.example/mcp".into(),
+                        subject: sub.into(),
+                        hosted_client: client.into(),
+                    },
+                )
+                .unwrap();
+            store.set_enabled(id, 1, true).unwrap();
+        }
+        store.migrate_custody().unwrap();
+        store.migrate_outbound().unwrap();
+        let key_file = dir.path().join("events.key");
+        std::fs::write(&key_file, [7u8; 32]).unwrap();
+        std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        store
+            .migrate_events(&crate::event_store::EventKey::load(&key_file).unwrap())
+            .unwrap();
+        store.migrate_retirement().unwrap();
+        store.migrate_outbound_owner().unwrap();
+        store.migrate_attachments().unwrap();
+        drop(store);
+
+        let listener = tokio::net::UnixListener::bind(&reg_sock).unwrap();
+        std::fs::set_permissions(&reg_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let reg_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    let mut line = String::new();
+                    let _ = stream.read_line(&mut line).await;
+                    let ready = serde_json::json!({
+                        "status":"ok","address":"gateway@bus","node":"bus",
+                        "reply_ttl_secs":604800,"idempotency_ttl_secs":604800,
+                        "svc_queue_cap":1000,"max_body_bytes":65536
+                    });
+                    let _ = stream
+                        .get_mut()
+                        .write_all(format!("{ready}\n").as_bytes())
+                        .await;
+                    loop {
+                        line.clear();
+                        if stream.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            break;
+                        }
+                        let _ = stream
+                            .get_mut()
+                            .write_all(b"{\"action\":\"timeout\"}\n")
+                            .await;
+                    }
+                });
+            }
+        });
+        let agent_listener = tokio::net::UnixListener::bind(&agent_sock).unwrap();
+        std::fs::set_permissions(&agent_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let profile = |iss: &str, sub: &str, client: &str, opaque_default: bool| {
+            serde_json::json!({
+                "service": "gateway",
+                "issuer": iss,
+                "resource": "https://gateway.example/mcp",
+                "subject": sub,
+                "hosted_client": client,
+                "opaque_default": opaque_default,
+                "introspection_url": "https://127.0.0.1:1/introspect",
+                "introspection_client": "lookup",
+                "client_secret_file": secret_file,
+                "required_scopes": ["identity:read"],
+                "timeout_ms": 1000,
+                "root_certificate_file": cert_file
+            })
+        };
+        let cfg = serde_json::json!({
+            "bind": "127.0.0.1:0",
+            "grant_store": store_file,
+            "request_timeout_ms": 60000,
+            "allowed_hosts": ["gateway.example"],
+            "allowed_origins": [],
+            "verifier_profiles": [
+                profile("https://issuer-1.example", "s1", "c1", true),
+                profile("https://issuer-2.example", "s2", "c2", false)
+            ],
+            "messaging": {
+                "xmsg": {
+                    "service": "gateway",
+                    "expected_node": "bus",
+                    "daemon_uid": xmsg::client::current_uid(),
+                    "register_socket": reg_sock,
+                    "agent_socket": agent_sock,
+                    "operation_timeout_ms": 1000
+                },
+                "manifest": {
+                    "reply_ttl_secs": 604800,
+                    "idempotency_ttl_secs": 604800,
+                    "svc_queue_cap": 1000,
+                    "dedup_lifetime_secs": 604800,
+                    "max_framed_bytes": 65536
+                },
+                "result_recovery_secs": 604800,
+                "submission_timeout_ms": 1000,
+                "max_reservations": 100,
+                "max_retained_bytes": 1048576
+            }
+        });
+        std::fs::write(&config_file, cfg.to_string()).unwrap();
+        std::fs::set_permissions(&config_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let serving = Serving::from_owner_file(&config_file).await.unwrap();
+        assert!(!serving.state.messaging.as_ref().unwrap().single_peer);
+
+        reg_task.abort();
+        drop(agent_listener);
     }
 }
 

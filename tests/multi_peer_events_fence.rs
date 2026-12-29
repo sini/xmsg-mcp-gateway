@@ -849,18 +849,12 @@ async fn two_peers_on_as_store_with_cutover_restart_and_rollback_to_one() {
     );
     drop(serving_cutover);
 
-    // 3. Roll back events and messaging to ONE peer (`grant-a2` only): startup succeeds, peer-b's rows stay ignored and unattributed.
+    // 3. Roll back events to ONE peer (`grant-a2` only): startup succeeds, peer-b's rows stay ignored and unattributed.
     fixture.config["events"] = json!({
         "grant_id": "grant-a2",
         "key_file": key_file,
         "dispatch_timeout_ms": 13000
     });
-    fixture.config["messaging"]["peers"] = json!([]);
-    fixture.config["messaging"]
-        .as_object_mut()
-        .unwrap()
-        .remove("peers");
-    fixture.config["messaging"]["xmsg"] = xmsg_peer_config("gateway", &reg_a, &agent_a);
     std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
 
     let serving_one = Serving::from_owner_file(&fixture.config_file)

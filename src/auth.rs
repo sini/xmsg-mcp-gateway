@@ -217,13 +217,6 @@ impl Verifier {
             .is_some_and(|local| local.server.has_explicit_client_service())
     }
 
-    pub(crate) fn local_services(&self) -> Vec<&str> {
-        self.local
-            .iter()
-            .flat_map(|local| local.server.clients.iter().map(|c| c.service.as_str()))
-            .collect()
-    }
-
     pub fn resource(&self) -> &str {
         self.profiles
             .first()

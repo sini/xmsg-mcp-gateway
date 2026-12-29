@@ -2234,3 +2234,192 @@ async fn single_client_legacy_configs_still_start() {
         "single-client config whose client.scopes omits events:subscribe with Events on must still start"
     );
 }
+
+#[tokio::test]
+async fn local_client_and_unmatched_remote_profile_with_single_xmsg_are_refused_at_startup() {
+    fixture::initialize_tracing_baseline();
+    let upstream = UpstreamFake::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let uid = unsafe { libc::geteuid() };
+
+    let dot_secret = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let lookup_secret = "ccccccccccccccccccccccccccccccccccccccccccc";
+    let remote_secret = "ddddddddddddddddddddddddddddddddddddddddddd";
+    let dot_secret_file = dir.path().join("dot-secret");
+    let lookup_secret_file = dir.path().join("lookup-secret");
+    let remote_secret_file = dir.path().join("remote-secret");
+    let liveness_token_file = dir.path().join("liveness-token");
+    let events_key_file = dir.path().join("events.key");
+    private_file(&dot_secret_file, dot_secret.as_bytes());
+    private_file(&lookup_secret_file, lookup_secret.as_bytes());
+    private_file(&remote_secret_file, remote_secret.as_bytes());
+    private_file(&liveness_token_file, b"liveness-secret");
+    private_file(&events_key_file, &[9u8; 32]);
+
+    let store_file = dir.path().join("grants.db");
+    let mut store = Store::initialize(&store_file).unwrap();
+    store.migrate_profiles().unwrap();
+    for (grant_id, service, issuer, subject, hosted_client) in [
+        (
+            "dot-as",
+            "xmsg-gateway",
+            "https://gateway.example",
+            "owner",
+            "dot",
+        ),
+        (
+            "remote-grant",
+            "xmsg-remote",
+            "https://remote.example/issuer",
+            "remote-owner",
+            "remote-client",
+        ),
+    ] {
+        let binding = Binding {
+            service: service.into(),
+            issuer: issuer.into(),
+            resource: "https://gateway.example/mcp".into(),
+            subject: subject.into(),
+            hosted_client: hosted_client.into(),
+        };
+        store.enroll(grant_id, &binding).unwrap();
+        store.set_enabled(grant_id, 1, true).unwrap();
+    }
+    store.migrate_custody().unwrap();
+    store.migrate_outbound().unwrap();
+    store
+        .migrate_events(&EventKey::load(&events_key_file).unwrap())
+        .unwrap();
+    store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
+    store.migrate_authorization_server().unwrap();
+    store.migrate_attachments().unwrap();
+    drop(store);
+
+    let gw_reg = dir.path().join("gw-reg.sock");
+    let gw_agent = dir.path().join("gw-agent.sock");
+    let rem_reg = dir.path().join("rem-reg.sock");
+    let rem_agent = dir.path().join("rem-agent.sock");
+    let _t1 = spawn_mock_register_socket_with_deliveries(
+        &gw_reg,
+        "xmsg-gateway",
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let _t2 = spawn_mock_agent_socket(&gw_agent);
+    let _t3 = spawn_mock_register_socket_with_deliveries(
+        &rem_reg,
+        "xmsg-remote",
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let _t4 = spawn_mock_agent_socket(&rem_agent);
+
+    let mut cfg = json!({
+        "bind": "127.0.0.1:0",
+        "grant_store": store_file,
+        "request_timeout_ms": 60000,
+        "allowed_hosts": ["gateway.example"],
+        "allowed_origins": [],
+        "verifier_profiles": [
+            {
+                "local": true,
+                "opaque_default": true,
+                "advertised": true,
+                "service": "xmsg-gateway",
+                "issuer": "https://gateway.example",
+                "resource": "https://gateway.example/mcp",
+                "subject": "owner",
+                "hosted_client": "dot",
+                "required_scopes": ["identity:read"]
+            },
+            {
+                "service": "xmsg-remote",
+                "issuer": "https://remote.example/issuer",
+                "resource": "https://gateway.example/mcp",
+                "audience": "remote-aud",
+                "subject": "remote-owner",
+                "hosted_client": "remote-client",
+                "introspection_url": format!("{}/introspect", upstream.origin),
+                "introspection_client": "remote-lookup",
+                "client_secret_file": remote_secret_file,
+                "required_scopes": ["identity:read"],
+                "timeout_ms": 5000,
+                "root_certificate_file": upstream.roots_file
+            }
+        ],
+        "authorization_server": {
+            "issuer": "https://gateway.example",
+            "client": {
+                "id": "dot",
+                "secret_file": dot_secret_file,
+                "redirect_uris": ["https://dot.example/cb"]
+            },
+            "upstream": {
+                "authorization_endpoint": format!("{}/auth", upstream.origin),
+                "token_endpoint": format!("{}/token", upstream.origin),
+                "client_id": "login",
+                "redirect_uri": "https://gateway.example/oauth/callback",
+                "verify": {
+                    "service": "xmsg-gateway",
+                    "issuer": "https://provider.example/issuer",
+                    "resource": "https://gateway.example/mcp",
+                    "audience": "login",
+                    "subject": "owner",
+                    "hosted_client": "login",
+                    "introspection_url": format!("{}/introspect", upstream.origin),
+                    "introspection_client": "lookup",
+                    "client_secret_file": lookup_secret_file,
+                    "required_scopes": ["openid"],
+                    "timeout_ms": 5000,
+                    "root_certificate_file": upstream.roots_file
+                }
+            },
+            "liveness": {
+                "api_url": upstream.origin,
+                "person": "owner",
+                "group": "login.access@test",
+                "canary_person": "canary",
+                "token_file": liveness_token_file
+            }
+        },
+        "messaging": {
+            "xmsg": {
+                "service": "xmsg-gateway",
+                "expected_node": "bus",
+                "daemon_uid": uid,
+                "register_socket": gw_reg,
+                "agent_socket": gw_agent
+            },
+            "manifest": {
+                "reply_ttl_secs": 604800,
+                "idempotency_ttl_secs": 86400,
+                "svc_queue_cap": 1000,
+                "dedup_lifetime_secs": 43200,
+                "max_framed_bytes": 65536
+            },
+            "submission_timeout_ms": 20000,
+            "max_reservations": 1000,
+            "max_retained_bytes": 67108864
+        }
+    });
+    let file = dir.path().join("cfg.json");
+    private_file(&file, cfg.to_string().as_bytes());
+
+    assert!(
+        Serving::from_owner_file(&file).await.is_err(),
+        "local client + unmatched remote profile with single messaging.xmsg must be refused"
+    );
+
+    cfg["messaging"]["peers"] = json!([{
+        "service": "xmsg-remote",
+        "expected_node": "bus",
+        "daemon_uid": uid,
+        "register_socket": rem_reg,
+        "agent_socket": rem_agent
+    }]);
+    private_file(&file, cfg.to_string().as_bytes());
+    assert!(
+        Serving::from_owner_file(&file).await.is_ok(),
+        "local client + matching remote profile with peers must start cleanly"
+    );
+}

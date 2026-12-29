@@ -395,6 +395,124 @@ async fn multi_peer_sessions_bind_by_verified_identity_and_isolate_reads_and_eff
 }
 
 #[tokio::test]
+async fn two_remote_profiles_with_unmatched_service_and_single_xmsg_are_refused_at_startup() {
+    let mut fixture = Fixture::new();
+    let directory = fixture.keys._directory.path().to_path_buf();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key_file = directory.join("events-key");
+    let second_binding = xmsg_mcp_gateway::grants::Binding {
+        service: "peer-unmatched".into(),
+        issuer: "https://issuer.example/peer-unmatched".into(),
+        resource: fixture.binding.resource.clone(),
+        subject: "subject-unmatched".into(),
+        hosted_client: "client-unmatched".into(),
+    };
+    {
+        let mut store = Store::open(&fixture.store_file).unwrap();
+        migrate_all(&mut store, &key_file);
+        store.enroll("grant-unmatched", &second_binding).unwrap();
+        store.set_enabled("grant-unmatched", 1, true).unwrap();
+        store
+            .set_outbound_policy("grant", 2, &send_policy())
+            .unwrap();
+        store
+            .set_outbound_policy("grant-unmatched", 2, &send_policy())
+            .unwrap();
+    }
+
+    let reg_a = directory.join("reg-a.sock");
+    let reg_b = directory.join("reg-b.sock");
+    let agent_a = directory.join("agent-a.sock");
+    let agent_b = directory.join("agent-b.sock");
+    let reg_a_task = spawn_mock_register_socket(&reg_a, "gateway");
+    let reg_b_task = spawn_mock_register_socket(&reg_b, "peer-unmatched");
+    let agent_a_task = spawn_mock_agent_socket(&agent_a, Arc::new(Mutex::new(Vec::new())));
+    let agent_b_task = spawn_mock_agent_socket(&agent_b, Arc::new(Mutex::new(Vec::new())));
+
+    let mut profile_a = fixture.config["verifier"].clone();
+    profile_a["opaque_default"] = json!(true);
+    profile_a["required_scopes"] = json!(["identity:read"]);
+    let mut profile_b = fixture.config["verifier"].clone();
+    profile_b["service"] = json!(second_binding.service);
+    profile_b["issuer"] = json!(second_binding.issuer);
+    profile_b["subject"] = json!(second_binding.subject);
+    profile_b["hosted_client"] = json!(second_binding.hosted_client);
+    profile_b["required_scopes"] = json!(["identity:read"]);
+
+    fixture.config.as_object_mut().unwrap().remove("verifier");
+    fixture.config["verifier_profiles"] = json!([profile_a, profile_b]);
+    fixture.config["request_timeout_ms"] = json!(60000);
+    fixture.config["messaging"] = json!({
+        "xmsg": xmsg_peer_config("gateway", &reg_a, &agent_a),
+        "manifest": {
+            "reply_ttl_secs": 604800,
+            "idempotency_ttl_secs": 604800,
+            "svc_queue_cap": 1000,
+            "dedup_lifetime_secs": 604800,
+            "max_framed_bytes": 65536
+        },
+        "result_recovery_secs": 604800,
+        "submission_timeout_ms": 1000,
+        "max_reservations": 100,
+        "max_retained_bytes": 1048576
+    });
+    std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
+
+    assert!(
+        Serving::from_owner_file(&fixture.config_file)
+            .await
+            .is_err(),
+        "two remote profiles with one unmatched service and single messaging.xmsg must be refused"
+    );
+
+    // Adding the matching peer session allows startup and routes each caller to its own session.
+    fixture.config["messaging"]["peers"] =
+        json!([xmsg_peer_config("peer-unmatched", &reg_b, &agent_b)]);
+    std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
+
+    let serving = Serving::from_owner_file(&fixture.config_file)
+        .await
+        .unwrap();
+    let token_b = {
+        let mut tokens = fixture.tokens.lock().unwrap();
+        tokens.get_mut("good-token").unwrap()["scope"] = json!("identity:read");
+        let mut claims = tokens["good-token"].clone();
+        claims["iss"] = json!(second_binding.issuer);
+        claims["sub"] = json!(second_binding.subject);
+        claims["client_id"] = json!(second_binding.hosted_client);
+        claims["scope"] = json!("identity:read");
+        let token = format!(
+            "e30.{}.signature",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
+        );
+        tokens.insert(token.clone(), claims);
+        token
+    };
+    let (status_a, body_a, _) = request(
+        &serving,
+        "good-token",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"xmsg_list","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(status_a, StatusCode::OK);
+    assert_eq!(body_a["result"]["isError"], false, "{body_a}");
+
+    let (status_b, body_b, _) = request(
+        &serving,
+        &token_b,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"xmsg_list","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(status_b, StatusCode::OK);
+    assert_eq!(body_b["result"]["isError"], false, "{body_b}");
+
+    reg_a_task.abort();
+    reg_b_task.abort();
+    agent_a_task.abort();
+    agent_b_task.abort();
+}
+
+#[tokio::test]
 async fn unmapped_principal_is_refused_before_any_read_or_effect() {
     let mut fixture = Fixture::new();
     let directory = fixture.keys._directory.path().to_path_buf();
@@ -451,43 +569,14 @@ async fn unmapped_principal_is_refused_before_any_read_or_effect() {
         "max_retained_bytes": 1048576
     });
 
-    let unmapped_token = {
-        let mut tokens = fixture.tokens.lock().unwrap();
-        let mut claims = tokens["good-token"].clone();
-        claims["iss"] = json!(unmapped_binding.issuer);
-        claims["sub"] = json!(unmapped_binding.subject);
-        claims["client_id"] = json!(unmapped_binding.hosted_client);
-        claims["scope"] = json!("identity:read events:subscribe");
-        let token = format!(
-            "e30.{}.signature",
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string())
-        );
-        tokens.insert(token.clone(), claims);
-        token
-    };
     std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
 
-    let serving = Serving::from_owner_file(&fixture.config_file)
-        .await
-        .unwrap();
-
-    for call in [
-        Fixture::call(),
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"xmsg_inbox","arguments":{}}}),
-        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"xmsg_read_message","arguments":{"message_id":"evt-1"}}}),
-        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"xmsg_read_attachment","arguments":{"message_id":"evt-1","index":0}}}),
-        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"xmsg_ack","arguments":{"message_id":"evt-1"}}}),
-        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"xmsg_message_status","arguments":{"request_id":"req-1"}}}),
-        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"xmsg_list","arguments":{}}}),
-        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"xmsg_send","arguments":{"to":"peer@bus","text":"hi","request_id":"req-2"}}}),
-        json!({"jsonrpc":"2.0","id":9,"method":"events/list","params":{}}),
-        json!({"jsonrpc":"2.0","id":10,"method":"events/subscribe","params":{"callback_url":"https://cb.example/hook","events":["message.received"]}}),
-        json!({"jsonrpc":"2.0","id":11,"method":"events/unsubscribe","params":{"subscription_id":"sub-1"}}),
-    ] {
-        let (status, _, _) = request(&serving, &unmapped_token, call.clone()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "expected 403 for {call}");
-    }
-    assert_eq!(ops.lock().unwrap().len(), 0);
+    assert!(
+        Serving::from_owner_file(&fixture.config_file)
+            .await
+            .is_err(),
+        "unmapped remote profile with messaging.peers must be refused at startup"
+    );
 
     reg_task.abort();
     agent_task.abort();
