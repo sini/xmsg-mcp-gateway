@@ -2966,7 +2966,14 @@ mod recovery_configuration_tests {
         std::fs::set_permissions(&config_file, std::fs::Permissions::from_mode(0o600)).unwrap();
 
         let serving = Serving::from_owner_file(&config_file).await.unwrap();
-        assert!(!serving.state.messaging.as_ref().unwrap().single_peer);
+        let messaging = serving.state.messaging.as_ref().unwrap();
+        assert!(!messaging.single_peer);
+        assert!(messaging
+            .resolve_peer_session(&VerifiedIdentity::test_with_service("gateway"))
+            .is_some());
+        assert!(messaging
+            .resolve_peer_session(&VerifiedIdentity::test_with_service("unmatched-peer"))
+            .is_none());
 
         reg_task.abort();
         drop(agent_listener);

@@ -30,6 +30,21 @@ impl VerifiedIdentity {
     pub fn service(&self) -> &str {
         &self.service
     }
+    #[cfg(test)]
+    pub(crate) fn test_with_service(service: &str) -> Self {
+        Self {
+            service: service.into(),
+            issuer: "https://issuer.example".into(),
+            resource: "https://gateway.example/mcp".into(),
+            subject: "subject".into(),
+            hosted_client: "client".into(),
+            expires_at: u64::MAX,
+            audience: "https://gateway.example/mcp".into(),
+            token_family: None,
+            admission: None,
+            admission_policy: None,
+        }
+    }
     pub fn issuer(&self) -> &str {
         &self.issuer
     }

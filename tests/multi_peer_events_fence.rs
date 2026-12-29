@@ -849,7 +849,12 @@ async fn two_peers_on_as_store_with_cutover_restart_and_rollback_to_one() {
     );
     drop(serving_cutover);
 
-    // 3. Roll back events to ONE peer (`grant-a2` only): startup succeeds, peer-b's rows stay ignored and unattributed.
+    // 3. Roll back to ONE peer (`grant-a2` only) by disabling `grant-b` while keeping its profile and `messaging.peers` entry:
+    //    startup succeeds, peer-a identity & inbox work, peer-b gets 403, and peer-b's rows stay ignored and unattributed.
+    {
+        let mut store = Store::open(&fixture.store_file).unwrap();
+        store.set_enabled("grant-b", 2, false).unwrap();
+    }
     fixture.config["events"] = json!({
         "grant_id": "grant-a2",
         "key_file": key_file,
@@ -860,6 +865,8 @@ async fn two_peers_on_as_store_with_cutover_restart_and_rollback_to_one() {
     let serving_one = Serving::from_owner_file(&fixture.config_file)
         .await
         .unwrap();
+    let (status_id_a, _, _) = request(&serving_one, "good-token", Fixture::call()).await;
+    assert_eq!(status_id_a, StatusCode::OK);
     let (status_one, inbox_one, _) = request(
         &serving_one,
         "good-token",
@@ -868,6 +875,16 @@ async fn two_peers_on_as_store_with_cutover_restart_and_rollback_to_one() {
     .await;
     assert_eq!(status_one, StatusCode::OK);
     assert!(!inbox_one.to_string().contains("up-b-1"));
+
+    let (status_id_b, _, _) = request(&serving_one, &token_b, Fixture::call()).await;
+    assert_eq!(status_id_b, StatusCode::FORBIDDEN);
+    let (status_inbox_b, _, _) = request(
+        &serving_one,
+        &token_b,
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"xmsg_inbox","arguments":{}}}),
+    )
+    .await;
+    assert_eq!(status_inbox_b, StatusCode::FORBIDDEN);
 
     reg_a_task.abort();
     reg_b_task.abort();

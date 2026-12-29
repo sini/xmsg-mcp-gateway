@@ -939,3 +939,53 @@ async fn multi_peer_read_and_list_outcomes_name_authenticated_service_without_se
     agent_a_task.abort();
     agent_b_task.abort();
 }
+
+#[tokio::test]
+async fn single_remote_profile_with_unmatched_messaging_peers_is_refused_at_startup() {
+    let mut fixture = Fixture::new();
+    let directory = fixture.keys._directory.path().to_path_buf();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let key_file = directory.join("events-key");
+    {
+        let mut store = Store::open(&fixture.store_file).unwrap();
+        migrate_all(&mut store, &key_file);
+    }
+
+    let reg_sock = directory.join("reg-other.sock");
+    let agent_sock = directory.join("agent-other.sock");
+    let reg_task = spawn_mock_register_socket(&reg_sock, "other-peer");
+    let agent_task = spawn_mock_agent_socket(&agent_sock, Arc::new(Mutex::new(Vec::new())));
+
+    let mut profile = fixture.config["verifier"].clone();
+    profile["opaque_default"] = json!(true);
+    profile["required_scopes"] = json!(["identity:read"]);
+
+    fixture.config.as_object_mut().unwrap().remove("verifier");
+    fixture.config["verifier_profiles"] = json!([profile]);
+    fixture.config["request_timeout_ms"] = json!(60000);
+    fixture.config["messaging"] = json!({
+        "peers": [xmsg_peer_config("other-peer", &reg_sock, &agent_sock)],
+        "manifest": {
+            "reply_ttl_secs": 604800,
+            "idempotency_ttl_secs": 604800,
+            "svc_queue_cap": 1000,
+            "dedup_lifetime_secs": 604800,
+            "max_framed_bytes": 65536
+        },
+        "result_recovery_secs": 604800,
+        "submission_timeout_ms": 1000,
+        "max_reservations": 100,
+        "max_retained_bytes": 1048576
+    });
+    std::fs::write(&fixture.config_file, fixture.config.to_string()).unwrap();
+
+    assert!(
+        Serving::from_owner_file(&fixture.config_file)
+            .await
+            .is_err(),
+        "single remote profile with unmatched messaging.peers must be refused at startup"
+    );
+
+    reg_task.abort();
+    agent_task.abort();
+}
