@@ -106,11 +106,26 @@ spec:
           args:
             - serve
             - --leaf
-            - --leaf-principal
-            - {{ .Values.xmsg.principal | quote }}
-            {{- range .Values.xmsg.extraPrincipals }}
-            - --leaf-principal
-            - {{ . | quote }}
+            {{ $primary := .Values.xmsg.principal -}}
+            {{- $extras := .Values.xmsg.extraPrincipals | default list -}}
+            {{- if $extras -}}
+            {{- if hasPrefix "svc:" $primary -}}
+            {{- fail "xmsg.principal must be a bare service name without svc: prefix" -}}
+            {{- end -}}
+            {{- $seen := dict $primary true -}}
+            {{- printf "\n            - --leaf-principal\n            - %s" (printf "svc:%s" $primary | quote) -}}
+            {{- range $extras -}}
+            {{- if or (not .) (hasPrefix "svc:" .) (regexMatch "\\s" .) -}}
+            {{- fail (printf "xmsg.extraPrincipals entries must be non-empty bare service names without svc: prefix or whitespace: %q" .) -}}
+            {{- end -}}
+            {{- if hasKey $seen . -}}
+            {{- fail (printf "xmsg.extraPrincipals contains duplicate or primary-matching principal %q" .) -}}
+            {{- end -}}
+            {{- $_ := set $seen . true -}}
+            {{- printf "\n            - --leaf-principal\n            - %s" (printf "svc:%s" . | quote) -}}
+            {{- end -}}
+            {{- else -}}
+            {{- printf "\n            - --leaf-principal\n            - %s" ($primary | quote) -}}
             {{- end }}
             # Required by --leaf; loopback in the pod's own network namespace.
             - --listen

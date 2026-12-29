@@ -412,6 +412,45 @@ def run(chart):
 
     check_peers_bundle(chart, files[0], failed)
 
+    # 13. extra-principals: empty keeps bare primary; non-empty renders svc:<name> on all principals
+    # while keeping messaging.xmsg.service bare, and refuses duplicates or primary-matching extras.
+    def leaf_principals(docs):
+        xmsg_c = next(
+            c for d in docs if d["kind"] == "Deployment"
+            for c in d["spec"]["template"]["spec"]["containers"]
+            if c["name"] == "xmsg"
+        )
+        args = xmsg_c["args"]
+        return [args[i + 1] for i, a in enumerate(args) if a == "--leaf-principal"]
+
+    primary = values_of(files[0])["xmsg"]["principal"]
+    default_docs = render(chart, files[0])
+    if leaf_principals(default_docs) != [primary]:
+        failed.setdefault("extra-principals", []).append(f"default principals mismatch: {leaf_principals(default_docs)}")
+
+    r_extra = helm(chart, files[0], "--set-json", 'xmsg.extraPrincipals=["xmsg-gemini","xmsg-codex"]')
+    if r_extra.returncode != 0:
+        failed.setdefault("extra-principals", []).append(f"extraPrincipals render failed: {r_extra.stderr.strip()}")
+    else:
+        extra_docs = [d for d in yaml.safe_load_all(r_extra.stdout) if d]
+        got_principals = leaf_principals(extra_docs)
+        expected_principals = [f"svc:{primary}", "svc:xmsg-gemini", "svc:xmsg-codex"]
+        if got_principals != expected_principals:
+            failed.setdefault("extra-principals", []).append(f"expected {expected_principals}, got {got_principals}")
+        cfg_cm = next(d for d in extra_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
+        serving_json = json.loads(cfg_cm["data"]["serving.json"])
+        if serving_json["messaging"]["xmsg"]["service"] != primary:
+            failed.setdefault("extra-principals", []).append(f"messaging.xmsg.service changed: {serving_json['messaging']['xmsg']['service']}")
+
+    for bad_label, bad_json in [
+        ("duplicate", '["xmsg-gemini","xmsg-gemini"]'),
+        ("primary", json.dumps([primary])),
+        ("svc-prefix", '["svc:xmsg-gemini"]'),
+    ]:
+        r_bad = helm(chart, files[0], "--set-json", f"xmsg.extraPrincipals={bad_json}")
+        if r_bad.returncode == 0:
+            failed.setdefault("extra-principals", []).append(f"expected refusal for {bad_label}: {bad_json}")
+
     return failed
 
 

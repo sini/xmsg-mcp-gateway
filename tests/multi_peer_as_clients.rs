@@ -1,4 +1,7 @@
 #[allow(dead_code)]
+#[path = "common/event_callback.rs"]
+mod event_callback;
+#[allow(dead_code)]
 #[path = "common/serving_fixture.rs"]
 mod fixture;
 #[allow(dead_code)]
@@ -23,7 +26,9 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tower::ServiceExt;
 use xmsg_mcp_gateway::{
+    auth::{Verifier, VerifierConfig},
     event_store::EventKey,
+    events::{Events, Subscribe, EVENT_NAME},
     grants::{Binding, Store},
     outbound::{Permission, Policy},
     serving::Serving,
@@ -75,6 +80,36 @@ impl UpstreamFake {
                         "client_id": "login",
                         "sub": "owner",
                         "scope": "openid",
+                        "exp": exp
+                    }),
+                ),
+            ),
+            (
+                "/introspect-dot".to_owned(),
+                (
+                    200u16,
+                    json!({
+                        "active": true,
+                        "iss": "https://gateway.example",
+                        "aud": "login-dot",
+                        "client_id": "dot",
+                        "sub": "owner",
+                        "scope": "identity:read events:subscribe",
+                        "exp": exp
+                    }),
+                ),
+            ),
+            (
+                "/introspect-gem".to_owned(),
+                (
+                    200u16,
+                    json!({
+                        "active": true,
+                        "iss": "https://gateway.example",
+                        "aud": "login-gem",
+                        "client_id": "gemini",
+                        "sub": "owner",
+                        "scope": "identity:read events:subscribe",
                         "exp": exp
                     }),
                 ),
@@ -213,7 +248,8 @@ fn spawn_mock_register_socket_with_deliveries(
                     "reply_ttl_secs": 604800,
                     "idempotency_ttl_secs": 86400,
                     "svc_queue_cap": 1000,
-                    "max_body_bytes": 65536
+                    "max_body_bytes": 65536,
+                    "max_attachment_bytes": 65536
                 });
                 stream
                     .get_mut()
@@ -279,6 +315,7 @@ fn spawn_mock_agent_socket(socket: &Path) -> tokio::task::JoinHandle<()> {
                 }
                 let response = json!({
                     "status": "ok",
+                    "id": "mock-sent-1",
                     "nodes": [{"node": "bus", "status": "ok"}],
                     "recipients": [],
                     "total": 0,
@@ -465,6 +502,7 @@ fn setup_store_for_two_peers(dir: &Path, key_file: &Path) -> std::path::PathBuf 
     store.migrate_retirement().unwrap();
     store.migrate_outbound_owner().unwrap();
     store.migrate_authorization_server().unwrap();
+    store.migrate_attachments().unwrap();
     let policy = Policy {
         send: Some(Permission {
             targets: ["*@bus".into()].into_iter().collect(),
@@ -508,24 +546,46 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
     let gem_reg = dir.path().join("gem-reg.sock");
     let gem_agent = dir.path().join("gem-agent.sock");
 
-    let dot_deliveries = Arc::new(Mutex::new(vec![json!({
-        "action": "deliver",
-        "messageId": "msg-dot-1",
-        "fromName": "alice",
-        "text": "hello dot",
-        "envelope": "hello dot",
-        "origin": {"id": null, "service": "alice", "node": "bus"},
-        "inReplyTo": null
-    })]));
-    let gem_deliveries = Arc::new(Mutex::new(vec![json!({
-        "action": "deliver",
-        "messageId": "msg-gem-1",
-        "fromName": "bob",
-        "text": "hello gemini",
-        "envelope": "hello gemini",
-        "origin": {"id": null, "service": "bob", "node": "bus"},
-        "inReplyTo": null
-    })]));
+    let dot_deliveries = Arc::new(Mutex::new(vec![
+        json!({
+            "action": "deliver",
+            "messageId": "msg-dot-1",
+            "fromName": "alice",
+            "text": "hello dot",
+            "envelope": "hello dot",
+            "origin": {"id": null, "service": "alice", "node": "bus"},
+            "inReplyTo": null
+        }),
+        json!({
+            "action": "deliver",
+            "messageId": "msg-dot-2",
+            "fromName": "alice",
+            "text": "reply to dot",
+            "envelope": "reply to dot",
+            "origin": {"id": null, "service": "alice", "node": "bus"},
+            "inReplyTo": "msg-dot-1"
+        }),
+    ]));
+    let gem_deliveries = Arc::new(Mutex::new(vec![
+        json!({
+            "action": "deliver",
+            "messageId": "msg-gem-1",
+            "fromName": "bob",
+            "text": "hello gemini",
+            "envelope": "hello gemini",
+            "origin": {"id": null, "service": "bob", "node": "bus"},
+            "inReplyTo": null
+        }),
+        json!({
+            "action": "deliver",
+            "messageId": "msg-gem-2",
+            "fromName": "bob",
+            "text": "reply to gemini",
+            "envelope": "reply to gemini",
+            "origin": {"id": null, "service": "bob", "node": "bus"},
+            "inReplyTo": "msg-gem-1"
+        }),
+    ]));
     let _t1 = spawn_mock_register_socket_with_deliveries(&dot_reg, "xmsg-gateway", dot_deliveries);
     let _t2 = spawn_mock_agent_socket(&dot_agent);
     let _t3 = spawn_mock_register_socket_with_deliveries(&gem_reg, "xmsg-gemini", gem_deliveries);
@@ -646,7 +706,7 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
     )
     .await;
 
-    // 1. Each reads only its own inbox, message body, and attachment; neither can read the other's.
+    // 1. Each reads only its own inbox, replies, message body, attachment, and cursors; both directions refused.
     let mut dot_text = String::new();
     let mut gem_text = String::new();
     for _ in 0..30 {
@@ -656,51 +716,267 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
         let (st_g, gem_inbox) = mcp_call(&router, &gem_at, "xmsg_inbox", json!({})).await;
         assert_eq!(st_g, StatusCode::OK);
         gem_text = gem_inbox.to_string();
-        if dot_text.contains("msg-dot-1") && gem_text.contains("msg-gem-1") {
+        if dot_text.contains("msg-dot-1")
+            && dot_text.contains("msg-dot-2")
+            && gem_text.contains("msg-gem-1")
+            && gem_text.contains("msg-gem-2")
+        {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert!(
-        dot_text.contains("msg-dot-1"),
-        "dot inbox missing msg-dot-1: {dot_text}"
+        dot_text.contains("msg-dot-1") && dot_text.contains("msg-dot-2"),
+        "dot inbox missing own messages/replies: {dot_text}"
     );
     assert!(
-        !dot_text.contains("msg-gem-1"),
+        !dot_text.contains("msg-gem-1") && !dot_text.contains("msg-gem-2"),
         "dot saw gemini's message: {dot_text}"
     );
     assert!(
-        gem_text.contains("msg-gem-1"),
-        "gemini inbox missing msg-gem-1: {gem_text}"
+        gem_text.contains("msg-gem-1") && gem_text.contains("msg-gem-2"),
+        "gemini inbox missing own messages/replies: {gem_text}"
     );
     assert!(
-        !gem_text.contains("msg-dot-1"),
+        !gem_text.contains("msg-dot-1") && !gem_text.contains("msg-dot-2"),
         "gemini saw dot's message: {gem_text}"
     );
 
-    let (_, cross_read) = mcp_call(
+    // Cursors from one peer are refused for the other peer.
+    let (_, dot_page) = mcp_call(&router, &dot_at, "xmsg_inbox", json!({"limit": 1})).await;
+    let dot_cursor = dot_page["result"]["structuredContent"]["next"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, gem_page) = mcp_call(&router, &gem_at, "xmsg_inbox", json!({"limit": 1})).await;
+    let gem_cursor = gem_page["result"]["structuredContent"]["next"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, dot_bad_cursor) =
+        mcp_call(&router, &dot_at, "xmsg_inbox", json!({"after": gem_cursor})).await;
+    assert_eq!(
+        dot_bad_cursor["error"]["code"], -32602,
+        "dot using gemini cursor must be refused: {dot_bad_cursor}"
+    );
+    let (_, gem_bad_cursor) =
+        mcp_call(&router, &gem_at, "xmsg_inbox", json!({"after": dot_cursor})).await;
+    assert_eq!(
+        gem_bad_cursor["error"]["code"], -32602,
+        "gemini using dot cursor must be refused: {gem_bad_cursor}"
+    );
+
+    // Bidirectional read_message and read_attachment (exact refusal state=not_found).
+    for (label, token, other_id) in [
+        ("gemini reading dot msg", &gem_at, "msg-dot-1"),
+        ("gemini reading dot reply", &gem_at, "msg-dot-2"),
+        ("dot reading gemini msg", &dot_at, "msg-gem-1"),
+        ("dot reading gemini reply", &dot_at, "msg-gem-2"),
+    ] {
+        let (_, cross_read) = mcp_call(
+            &router,
+            token,
+            "xmsg_read_message",
+            json!({"message_id": other_id}),
+        )
+        .await;
+        assert_eq!(
+            cross_read["result"]["structuredContent"]["state"], "not_found",
+            "{label}: {cross_read}"
+        );
+        let (_, cross_att) = mcp_call(
+            &router,
+            token,
+            "xmsg_read_attachment",
+            json!({"message_id": other_id, "index": 0}),
+        )
+        .await;
+        assert_eq!(
+            cross_att["result"]["isError"],
+            json!(false),
+            "{label} attachment error flag: {cross_att}"
+        );
+        assert_eq!(
+            cross_att["result"]["structuredContent"]["state"], "not_found",
+            "{label} attachment exact refusal: {cross_att}"
+        );
+    }
+
+    // Bidirectional xmsg_reply and xmsg_message_status isolation.
+    let (st_dr, dot_reply_res) = mcp_call(
+        &router,
+        &dot_at,
+        "xmsg_reply",
+        json!({"message_id": "msg-dot-1", "text": "ack dot", "request_id": "req-dot-reply-1"}),
+    )
+    .await;
+    assert_eq!(st_dr, StatusCode::OK, "dot reply failed: {dot_reply_res}");
+    assert_ne!(dot_reply_res["result"]["isError"], json!(true), "{dot_reply_res}");
+
+    let (st_gr, gem_reply_res) = mcp_call(
         &router,
         &gem_at,
-        "xmsg_read_message",
-        json!({"message_id": "msg-dot-1"}),
+        "xmsg_reply",
+        json!({"message_id": "msg-gem-1", "text": "ack gem", "request_id": "req-gem-reply-1"}),
+    )
+    .await;
+    assert_eq!(st_gr, StatusCode::OK, "gemini reply failed: {gem_reply_res}");
+    assert_ne!(gem_reply_res["result"]["isError"], json!(true), "{gem_reply_res}");
+
+    let (st_dot_cross_reply, dot_cross_reply) = mcp_call(
+        &router,
+        &dot_at,
+        "xmsg_reply",
+        json!({"message_id": "msg-gem-1", "text": "cross", "request_id": "req-dot-cross"}),
     )
     .await;
     assert_eq!(
-        cross_read["result"]["structuredContent"]["state"], "not_found",
-        "cross read must not expose dot's message: {cross_read}"
+        st_dot_cross_reply, StatusCode::FORBIDDEN,
+        "dot replying to gemini msg must be refused: {dot_cross_reply}"
     );
-    let (_, cross_att) = mcp_call(
+    let (st_gem_cross_reply, gem_cross_reply) = mcp_call(
         &router,
         &gem_at,
-        "xmsg_read_attachment",
-        json!({"message_id": "msg-dot-1", "index": 0}),
+        "xmsg_reply",
+        json!({"message_id": "msg-dot-1", "text": "cross", "request_id": "req-gem-cross"}),
     )
     .await;
+    assert_eq!(
+        st_gem_cross_reply, StatusCode::FORBIDDEN,
+        "gemini replying to dot msg must be refused: {gem_cross_reply}"
+    );
+
+    let (_, dot_cross_status) = mcp_call(
+        &router,
+        &dot_at,
+        "xmsg_message_status",
+        json!({"request_id": "req-gem-reply-1"}),
+    )
+    .await;
+    assert_eq!(
+        dot_cross_status["result"]["structuredContent"]["state"], "not_found",
+        "dot reading gemini reply status must be refused: {dot_cross_status}"
+    );
+    let (_, gem_cross_status) = mcp_call(
+        &router,
+        &gem_at,
+        "xmsg_message_status",
+        json!({"request_id": "req-dot-reply-1"}),
+    )
+    .await;
+    assert_eq!(
+        gem_cross_status["result"]["structuredContent"]["state"], "not_found",
+        "gemini reading dot reply status must be refused: {gem_cross_status}"
+    );
+
+    // 1b. Events: two clients subscribed, each gets only its own subscription and cannot touch the other's.
+    let cb_secret_dot = format!(
+        "whsec_{}",
+        base64::engine::general_purpose::STANDARD.encode([11u8; 32])
+    );
+    let cb_secret_gem = format!(
+        "whsec_{}",
+        base64::engine::general_purpose::STANDARD.encode([22u8; 32])
+    );
+    let cb_dot = event_callback::CallbackFixture::new(&cb_secret_dot);
+    let cb_gem = event_callback::CallbackFixture::new(&cb_secret_gem);
+    let ev_key = EventKey::load(&events_key_file).unwrap();
+    let dot_ev_verifier = Verifier::from_config(VerifierConfig {
+        service: "xmsg-gateway".into(),
+        issuer: "https://gateway.example".into(),
+        resource: "https://gateway.example/mcp".into(),
+        audience: Some("login-dot".into()),
+        subject: "owner".into(),
+        hosted_client: "dot".into(),
+        introspection_url: format!("{}/introspect-dot", upstream.origin),
+        introspection_client: "lookup".into(),
+        client_secret_file: lookup_secret_file.clone(),
+        required_scopes: vec!["identity:read".into(), "events:subscribe".into()],
+        timeout_ms: 5000,
+        root_certificate_file: Some(upstream.roots_file.clone()),
+        provider_addresses: Vec::new(),
+    })
+    .unwrap();
+    let gem_ev_verifier = Verifier::from_config(VerifierConfig {
+        service: "xmsg-gemini".into(),
+        issuer: "https://gateway.example".into(),
+        resource: "https://gateway.example/mcp".into(),
+        audience: Some("login-gem".into()),
+        subject: "owner".into(),
+        hosted_client: "gemini".into(),
+        introspection_url: format!("{}/introspect-gem", upstream.origin),
+        introspection_client: "lookup".into(),
+        client_secret_file: lookup_secret_file.clone(),
+        required_scopes: vec!["identity:read".into(), "events:subscribe".into()],
+        timeout_ms: 5000,
+        root_certificate_file: Some(upstream.roots_file.clone()),
+        provider_addresses: Vec::new(),
+    })
+    .unwrap();
+    let dot_ev_id = dot_ev_verifier.verify("fixture-dot").await.unwrap();
+    let gem_ev_id = gem_ev_verifier.verify("fixture-gem").await.unwrap();
+    let dot_events = Events::with_transport(
+        store_file.clone(),
+        ev_key.clone(),
+        Arc::new(dot_ev_verifier),
+        "dot-as".into(),
+        cb_dot.transport.clone(),
+    );
+    let gem_events = Events::with_transport(
+        store_file.clone(),
+        ev_key,
+        Arc::new(gem_ev_verifier),
+        "gemini-as".into(),
+        cb_gem.transport.clone(),
+    );
+    let dot_sub_req: Subscribe = serde_json::from_value(json!({
+        "name": EVENT_NAME,
+        "arguments": {},
+        "delivery": {"mode": "webhook", "url": cb_dot.url, "secret": cb_secret_dot},
+        "cursor": null
+    }))
+    .unwrap();
+    let gem_sub_req: Subscribe = serde_json::from_value(json!({
+        "name": EVENT_NAME,
+        "arguments": {},
+        "delivery": {"mode": "webhook", "url": cb_gem.url, "secret": cb_secret_gem},
+        "cursor": null
+    }))
+    .unwrap();
+    let dot_sub = dot_events
+        .subscribe(&dot_ev_id, "fixture-dot", "bus", "xmsg-gateway@bus", dot_sub_req)
+        .await
+        .unwrap();
+    let gem_sub = gem_events
+        .subscribe(&gem_ev_id, "fixture-gem", "bus", "xmsg-gemini@bus", gem_sub_req)
+        .await
+        .unwrap();
+    assert_ne!(dot_sub["id"], gem_sub["id"]);
+    // Cross-cursor subscribe is rejected.
+    let dot_with_gem_cursor: Subscribe = serde_json::from_value(json!({
+        "name": EVENT_NAME,
+        "arguments": {},
+        "delivery": {"mode": "webhook", "url": cb_dot.url, "secret": cb_secret_dot},
+        "cursor": gem_sub["cursor"]
+    }))
+    .unwrap();
     assert!(
-        cross_att["result"]["isError"].as_bool().unwrap_or(false)
-            || cross_att["result"]["structuredContent"]["state"] == "not_found"
-            || cross_att["error"].is_object(),
-        "cross attachment must not expose dot's message: {cross_att}"
+        dot_events
+            .subscribe(&dot_ev_id, "fixture-dot", "bus", "xmsg-gateway@bus", dot_with_gem_cursor)
+            .await
+            .is_err(),
+        "dot must not accept gemini's event cursor"
+    );
+    // Each peer's inbox reports its own active subscription.
+    let (_, dot_inbox_ev) = mcp_call(&router, &dot_at, "xmsg_inbox", json!({})).await;
+    assert_eq!(
+        dot_inbox_ev["result"]["structuredContent"]["events_status"]["subscription"]["state"],
+        "active"
+    );
+    let (_, gem_inbox_ev) = mcp_call(&router, &gem_at, "xmsg_inbox", json!({})).await;
+    assert_eq!(
+        gem_inbox_ev["result"]["structuredContent"]["events_status"]["subscription"]["state"],
+        "active"
     );
 
     // 2. Refresh keeps each token on its own service.
@@ -729,7 +1005,7 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
     assert!(gem_inbox2.to_string().contains("msg-gem-1"));
     assert!(!gem_inbox2.to_string().contains("msg-dot-1"));
 
-    // 3. Restart preserves each token on its own service.
+    // 3. Restart preserves each token on its own service, and dot's refresh token works after restart.
     drop(router);
     drop(serving);
     let serving2 = Serving::from_owner_file(&cfg_file).await.unwrap();
@@ -738,17 +1014,119 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
     assert!(dot_inbox2.to_string().contains("msg-dot-1"));
     let (_, gem_inbox3) = mcp_call(&router2, &gem_at2, "xmsg_inbox", json!({})).await;
     assert!(gem_inbox3.to_string().contains("msg-gem-1"));
-    let _ = (dot_rt, dot_basic);
 
-    // 4. Disabling one grant stops that peer and leaves the other working.
+    let mut dot_ref_q = reqwest::Url::parse("https://form.invalid").unwrap();
+    dot_ref_q
+        .query_pairs_mut()
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("refresh_token", &dot_rt);
+    let (st_dot_ref, _, dot_ref_body) = http_req(
+        router2.clone(),
+        "POST",
+        "/oauth/token",
+        vec![
+            ("authorization", &dot_basic),
+            ("content-type", "application/x-www-form-urlencoded"),
+        ],
+        dot_ref_q.query().unwrap(),
+    )
+    .await;
+    assert_eq!(st_dot_ref, StatusCode::OK, "dot refresh after restart failed: {dot_ref_body}");
+    let dot_at2 = serde_json::from_str::<Value>(&dot_ref_body).unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (_, dot_inbox_ref) = mcp_call(&router2, &dot_at2, "xmsg_inbox", json!({})).await;
+    assert!(dot_inbox_ref.to_string().contains("msg-dot-1"));
+    assert!(!dot_inbox_ref.to_string().contains("msg-gem-1"));
+
+    // 4. Disabling one grant while it has a buffered event stops that event from being delivered
+    // while the other peer's buffered event and MCP calls continue unaffected.
+    let now_buf = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    {
+        let conn = rusqlite::Connection::open(&store_file).unwrap();
+        for (ev_id, up_id, grant_id, mailbox, fp) in [
+            ("evt-dot-buf", "up-dot-buf", "dot-as", "xmsg-gateway@bus", "fp-dot-buf"),
+            ("evt-gem-buf", "up-gem-buf", "gemini-as", "xmsg-gemini@bus", "fp-gem-buf"),
+        ] {
+            conn.execute(
+                "INSERT INTO custody_items(
+                    bus, upstream_id, event_id, grant_id, grant_revision,
+                    mailbox, owner, origin, text, envelope, in_reply_to,
+                    fingerprint, received_at, expires_at, held
+                ) VALUES('bus', ?1, ?2, ?3, 3, ?4, 'owner', '{\"id\":null,\"service\":\"sender\",\"node\":\"bus\"}', 'buffered text', NULL, NULL, ?5, ?6, ?7, 1)",
+                rusqlite::params![up_id, ev_id, grant_id, mailbox, fp, now_buf, now_buf + 3600],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO custody_outbox(event_id, state, attempts, next_attempt) VALUES(?1, 'pending', 0, 0)",
+                [ev_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO event_occurrences(event_id) VALUES(?1)",
+                [ev_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO event_authorizations(event_id, acceptance_class, dispatch_revision) VALUES(?1, 'current', 3)",
+                [ev_id],
+            )
+            .unwrap();
+        }
+    }
     let mut store = Store::open(&store_file).unwrap();
     store.set_enabled("gemini-as", 3, false).unwrap();
     drop(store);
+
+    let mut dot_attempted = false;
+    let mut gem_held = false;
+    let mut last_dot = (String::new(), 0i64, Option::<String>::None);
+    for _ in 0..60 {
+        let conn = rusqlite::Connection::open(&store_file).unwrap();
+        let (dot_state, dot_attempts, dot_err): (String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT o.state, o.attempts, o.last_error
+                 FROM custody_outbox o
+                 JOIN custody_items c ON c.event_id = o.event_id
+                 WHERE c.grant_id = 'dot-as' AND c.upstream_id = 'msg-dot-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        last_dot = (dot_state.clone(), dot_attempts, dot_err.clone());
+        let (gem_state, gem_attempts): (String, i64) = conn
+            .query_row(
+                "SELECT state, attempts FROM custody_outbox WHERE event_id='evt-gem-buf'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        dot_attempted =
+            dot_state != "held" && (dot_attempts > 0 || dot_err.is_some() || dot_state != "pending");
+        gem_held = gem_state == "held" && gem_attempts == 0;
+        if dot_attempted && gem_held {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(gem_held, "disabled gemini buffered event must move to held with 0 attempts");
+    assert!(
+        dot_attempted,
+        "live dot event worker must still process dot's buffered event: {last_dot:?}"
+    );
+
     let (st_disabled, _) = mcp_call(&router2, &gem_at2, "xmsg_inbox", json!({})).await;
     assert_eq!(st_disabled, StatusCode::FORBIDDEN);
-    let (st_dot_still_ok, dot_inbox3) = mcp_call(&router2, &dot_at, "xmsg_inbox", json!({})).await;
+    let (st_dot_still_ok, dot_inbox3) = mcp_call(&router2, &dot_at2, "xmsg_inbox", json!({})).await;
     assert_eq!(st_dot_still_ok, StatusCode::OK);
-    assert!(dot_inbox3.to_string().contains("msg-dot-1"));
+    assert!(
+        dot_inbox3.to_string().contains("msg-dot-1"),
+        "dot_inbox3 missing msg-dot-1: {dot_inbox3}"
+    );
 
     // 5. Two clients omitting `service` on the same service are still allowed (unchanged).
     drop(router2);
@@ -793,6 +1171,7 @@ async fn single_client_without_service_behaves_and_stores_unchanged() {
     store.migrate_retirement().unwrap();
     store.migrate_outbound_owner().unwrap();
     store.migrate_authorization_server().unwrap();
+    store.migrate_attachments().unwrap();
     drop(store);
 
     let reg = dir.path().join("reg.sock");
