@@ -1363,8 +1363,22 @@ async fn startup_refuses_unmatched_client_service_and_duplicate_explicit_service
 
     let dot_reg = dir.path().join("dot-reg.sock");
     let dot_agent = dir.path().join("dot-agent.sock");
+    let gem_reg = dir.path().join("gem-reg.sock");
+    let gem_agent = dir.path().join("gem-agent.sock");
+    let _t1 = spawn_mock_register_socket_with_deliveries(
+        &dot_reg,
+        "xmsg-gateway",
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let _t2 = spawn_mock_agent_socket(&dot_agent);
+    let _t3 = spawn_mock_register_socket_with_deliveries(
+        &gem_reg,
+        "xmsg-gemini",
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let _t4 = spawn_mock_agent_socket(&gem_agent);
 
-    // 1. Client service without matching messaging.peers entry -> refused.
+    // 0. Valid control starts cleanly with open sockets and matching store.
     let mut cfg = json!({
         "bind": "127.0.0.1:0",
         "grant_store": store_file,
@@ -1431,6 +1445,13 @@ async fn startup_refuses_unmatched_client_service_and_duplicate_explicit_service
                 "register_socket": dot_reg,
                 "agent_socket": dot_agent
             },
+            "peers": [{
+                "service": "xmsg-gemini",
+                "expected_node": "bus",
+                "daemon_uid": uid,
+                "register_socket": gem_reg,
+                "agent_socket": gem_agent
+            }],
             "manifest": {
                 "reply_ttl_secs": 604800,
                 "idempotency_ttl_secs": 86400,
@@ -1443,19 +1464,481 @@ async fn startup_refuses_unmatched_client_service_and_duplicate_explicit_service
             "max_retained_bytes": 67108864
         }
     });
-    let cfg_file = dir.path().join("unmatched.json");
-    private_file(&cfg_file, cfg.to_string().as_bytes());
+    let valid_file = dir.path().join("valid.json");
+    private_file(&valid_file, cfg.to_string().as_bytes());
+    let valid_serving = Serving::from_owner_file(&valid_file)
+        .await
+        .expect("valid control must start");
+    drop(valid_serving);
+
+    // 1. Primary client's service mismatch (with matching store & peers so only the primary check refuses) -> refused.
+    let primary_store_file = dir.path().join("primary-grants.db");
+    let mut primary_store = Store::initialize(&primary_store_file).unwrap();
+    primary_store.migrate_profiles().unwrap();
+    let primary_gem_binding = Binding {
+        service: "xmsg-gemini".into(),
+        issuer: "https://gateway.example".into(),
+        resource: "https://gateway.example/mcp".into(),
+        subject: "owner".into(),
+        hosted_client: "dot".into(),
+    };
+    primary_store
+        .enroll("dot-as", &primary_gem_binding)
+        .unwrap();
+    primary_store.set_enabled("dot-as", 1, true).unwrap();
+    primary_store.migrate_custody().unwrap();
+    primary_store.migrate_outbound().unwrap();
+    primary_store
+        .migrate_events(&EventKey::load(&events_key_file).unwrap())
+        .unwrap();
+    primary_store.migrate_retirement().unwrap();
+    primary_store.migrate_outbound_owner().unwrap();
+    primary_store.migrate_authorization_server().unwrap();
+    primary_store.migrate_attachments().unwrap();
+    drop(primary_store);
+
+    let mut primary_mismatch = cfg.clone();
+    primary_mismatch["grant_store"] = json!(primary_store_file);
+    primary_mismatch["authorization_server"]["client"]["service"] = json!("xmsg-gemini");
+    primary_mismatch["authorization_server"]
+        .as_object_mut()
+        .unwrap()
+        .remove("clients");
+    let primary_file = dir.path().join("primary-mismatch.json");
+    private_file(&primary_file, primary_mismatch.to_string().as_bytes());
     assert!(
-        Serving::from_owner_file(&cfg_file).await.is_err(),
+        Serving::from_owner_file(&primary_file).await.is_err(),
+        "primary client service mismatch must be refused at startup"
+    );
+
+    // 2. Client service without matching messaging.peers entry -> refused.
+    let mut unmatched = cfg.clone();
+    unmatched["messaging"]
+        .as_object_mut()
+        .unwrap()
+        .remove("peers");
+    let unmatched_file = dir.path().join("unmatched.json");
+    private_file(&unmatched_file, unmatched.to_string().as_bytes());
+    assert!(
+        Serving::from_owner_file(&unmatched_file).await.is_err(),
         "unmatched client service must be refused at startup"
     );
 
-    // 2. Two clients on one service when explicit `service` is set -> refused.
+    // 3. Two clients on one service when explicit `service` is set, with a matching store -> refused.
+    let dup_store_file = dir.path().join("dup-grants.db");
+    let mut dup_store = Store::initialize(&dup_store_file).unwrap();
+    dup_store.migrate_profiles().unwrap();
+    for (grant_id, hosted_client) in [("dot-as", "dot"), ("gemini-as", "gemini")] {
+        let binding = Binding {
+            service: "xmsg-gateway".into(),
+            issuer: "https://gateway.example".into(),
+            resource: "https://gateway.example/mcp".into(),
+            subject: "owner".into(),
+            hosted_client: hosted_client.into(),
+        };
+        dup_store.enroll(grant_id, &binding).unwrap();
+        dup_store.set_enabled(grant_id, 1, true).unwrap();
+    }
+    dup_store.migrate_custody().unwrap();
+    dup_store.migrate_outbound().unwrap();
+    dup_store
+        .migrate_events(&EventKey::load(&events_key_file).unwrap())
+        .unwrap();
+    dup_store.migrate_retirement().unwrap();
+    dup_store.migrate_outbound_owner().unwrap();
+    dup_store.migrate_authorization_server().unwrap();
+    dup_store.migrate_attachments().unwrap();
+    drop(dup_store);
+
+    cfg["grant_store"] = json!(dup_store_file);
     cfg["authorization_server"]["clients"][0]["service"] = json!("xmsg-gateway");
+    cfg["messaging"].as_object_mut().unwrap().remove("peers");
     let dup_file = dir.path().join("dup.json");
     private_file(&dup_file, cfg.to_string().as_bytes());
     assert!(
         Serving::from_owner_file(&dup_file).await.is_err(),
         "two clients on one service with explicit service must be refused"
+    );
+}
+
+#[tokio::test]
+async fn per_client_scopes_limit_tools_independently_of_server_scopes() {
+    fixture::initialize_tracing_baseline();
+    let upstream = UpstreamFake::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let uid = unsafe { libc::geteuid() };
+
+    let dot_secret = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let gemini_secret = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let dot_secret_file = dir.path().join("dot-secret");
+    let gemini_secret_file = dir.path().join("gemini-secret");
+    let lookup_secret_file = dir.path().join("lookup-secret");
+    let liveness_token_file = dir.path().join("liveness-token");
+    let events_key_file = dir.path().join("events.key");
+    private_file(&dot_secret_file, dot_secret.as_bytes());
+    private_file(&gemini_secret_file, gemini_secret.as_bytes());
+    private_file(&lookup_secret_file, b"lookup-secret");
+    private_file(&liveness_token_file, b"liveness-token");
+    private_file(&events_key_file, &[7u8; 32]);
+    let store_file = setup_store_for_two_peers(dir.path(), &events_key_file);
+
+    let dot_reg = dir.path().join("dot-reg.sock");
+    let dot_agent = dir.path().join("dot-agent.sock");
+    let gem_reg = dir.path().join("gem-reg.sock");
+    let gem_agent = dir.path().join("gem-agent.sock");
+    let _t1 = spawn_mock_register_socket_with_deliveries(
+        &dot_reg,
+        "xmsg-gateway",
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let _t2 = spawn_mock_agent_socket(&dot_agent);
+    let _t3 = spawn_mock_register_socket_with_deliveries(
+        &gem_reg,
+        "xmsg-gemini",
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let _t4 = spawn_mock_agent_socket(&gem_agent);
+
+    let cfg = json!({
+        "bind": "127.0.0.1:0",
+        "grant_store": store_file,
+        "request_timeout_ms": 60000,
+        "allowed_hosts": ["gateway.example"],
+        "allowed_origins": [],
+        "verifier_profiles": [{
+            "local": true,
+            "opaque_default": true,
+            "advertised": true,
+            "service": "xmsg-gateway",
+            "issuer": "https://gateway.example",
+            "resource": "https://gateway.example/mcp",
+            "subject": "owner",
+            "hosted_client": "dot",
+            "required_scopes": ["identity:read", "events:subscribe", "xmsg:send", "xmsg:reply"]
+        }],
+        "authorization_server": {
+            "issuer": "https://gateway.example",
+            "client": {
+                "id": "dot",
+                "secret_file": dot_secret_file,
+                "redirect_uris": ["https://dot.example/cb"]
+            },
+            "clients": [{
+                "id": "gemini",
+                "service": "xmsg-gemini",
+                "secret_file": gemini_secret_file,
+                "redirect_uris": ["https://gemini.example/cb"],
+                "scopes": ["identity:read"]
+            }],
+            "upstream": {
+                "authorization_endpoint": format!("{}/auth", upstream.origin),
+                "token_endpoint": format!("{}/token", upstream.origin),
+                "client_id": "login",
+                "redirect_uri": "https://gateway.example/oauth/callback",
+                "verify": {
+                    "service": "xmsg-gateway",
+                    "issuer": "https://provider.example/issuer",
+                    "resource": "https://gateway.example/mcp",
+                    "audience": "login",
+                    "subject": "owner",
+                    "hosted_client": "login",
+                    "introspection_url": format!("{}/introspect", upstream.origin),
+                    "introspection_client": "lookup",
+                    "client_secret_file": lookup_secret_file,
+                    "required_scopes": ["openid"],
+                    "timeout_ms": 5000,
+                    "root_certificate_file": upstream.roots_file
+                }
+            },
+            "liveness": {
+                "api_url": upstream.origin,
+                "person": "owner",
+                "group": "login.access@test",
+                "canary_person": "canary",
+                "token_file": liveness_token_file
+            }
+        },
+        "messaging": {
+            "xmsg": {
+                "service": "xmsg-gateway",
+                "expected_node": "bus",
+                "daemon_uid": uid,
+                "register_socket": dot_reg,
+                "agent_socket": dot_agent
+            },
+            "peers": [{
+                "service": "xmsg-gemini",
+                "expected_node": "bus",
+                "daemon_uid": uid,
+                "register_socket": gem_reg,
+                "agent_socket": gem_agent
+            }],
+            "manifest": {
+                "reply_ttl_secs": 604800,
+                "idempotency_ttl_secs": 86400,
+                "svc_queue_cap": 1000,
+                "dedup_lifetime_secs": 43200,
+                "max_framed_bytes": 65536
+            },
+            "submission_timeout_ms": 20000,
+            "max_reservations": 1000,
+            "max_retained_bytes": 67108864
+        }
+    });
+    let cfg_file = dir.path().join("scopes.json");
+    private_file(&cfg_file, cfg.to_string().as_bytes());
+    let serving = Serving::from_owner_file(&cfg_file).await.unwrap();
+    let router = serving.router();
+
+    let (dot_at, _, _) =
+        issue_tokens_via_oauth(&router, "dot", dot_secret, "https://dot.example/cb").await;
+    let (gem_at, _, _) = issue_tokens_via_oauth(
+        &router,
+        "gemini",
+        gemini_secret,
+        "https://gemini.example/cb",
+    )
+    .await;
+
+    let list_tools = |token: &str| {
+        let router = router.clone();
+        let auth = format!("Bearer {token}");
+        async move {
+            let body =
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}).to_string();
+            let (st, _, resp) = http_req(
+                router,
+                "POST",
+                "/mcp",
+                vec![
+                    ("authorization", &auth),
+                    ("content-type", "application/json"),
+                    ("accept", "application/json"),
+                    ("mcp-protocol-version", "2025-11-25"),
+                ],
+                &body,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            let v: Value = serde_json::from_str(&resp).unwrap();
+            v["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    let dot_tools = list_tools(&dot_at).await;
+    let gem_tools = list_tools(&gem_at).await;
+    assert!(dot_tools.iter().any(|t| t == "xmsg_send"));
+    assert!(dot_tools.iter().any(|t| t == "xmsg_list"));
+    assert!(
+        !gem_tools.iter().any(|t| t == "xmsg_send"),
+        "gemini without xmsg:send must not advertise xmsg_send: {gem_tools:?}"
+    );
+    assert!(
+        !gem_tools.iter().any(|t| t == "xmsg_list"),
+        "gemini without xmsg:send must not advertise xmsg_list: {gem_tools:?}"
+    );
+
+    let (st_dot_list, _) = mcp_call(&router, &dot_at, "xmsg_list", json!({})).await;
+    assert_eq!(st_dot_list, StatusCode::OK);
+    let (st_gem_send, gem_send_body) = mcp_call(
+        &router,
+        &gem_at,
+        "xmsg_send",
+        json!({"to": "alice@bus", "text": "hi", "request_id": "req-gem-denied"}),
+    )
+    .await;
+    assert!(
+        st_gem_send == StatusCode::FORBIDDEN || gem_send_body["error"]["code"] == -32004,
+        "gemini without xmsg:send must be refused: {st_gem_send} {gem_send_body}"
+    );
+}
+
+#[tokio::test]
+async fn single_client_legacy_configs_still_start() {
+    fixture::initialize_tracing_baseline();
+    let upstream = UpstreamFake::new();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let uid = unsafe { libc::geteuid() };
+
+    let dot_secret_file = dir.path().join("dot-secret");
+    let lookup_secret_file = dir.path().join("lookup-secret");
+    let liveness_token_file = dir.path().join("liveness-token");
+    let events_key_file = dir.path().join("events.key");
+    private_file(
+        &dot_secret_file,
+        b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    );
+    private_file(&lookup_secret_file, b"lookup-secret");
+    private_file(&liveness_token_file, b"liveness-token");
+    private_file(&events_key_file, &[7u8; 32]);
+
+    let reg = dir.path().join("reg.sock");
+    let agent = dir.path().join("agent.sock");
+    let _t1 = spawn_mock_register_socket_with_deliveries(
+        &reg,
+        "xmsg-gateway",
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let _t2 = spawn_mock_agent_socket(&agent);
+
+    let init_store = |name: &str, service: &str| {
+        let store_file = dir.path().join(name);
+        let mut store = Store::initialize(&store_file).unwrap();
+        let binding = Binding {
+            service: service.into(),
+            issuer: "https://gateway.example".into(),
+            resource: "https://gateway.example/mcp".into(),
+            subject: "owner".into(),
+            hosted_client: "dot".into(),
+        };
+        store.enroll("dot-as", &binding).unwrap();
+        store.set_enabled("dot-as", 1, true).unwrap();
+        store.migrate_profiles().unwrap();
+        store.migrate_custody().unwrap();
+        store.migrate_outbound().unwrap();
+        store
+            .migrate_events(&EventKey::load(&events_key_file).unwrap())
+            .unwrap();
+        store.migrate_retirement().unwrap();
+        store.migrate_outbound_owner().unwrap();
+        store.migrate_authorization_server().unwrap();
+        store.migrate_attachments().unwrap();
+        store_file
+    };
+
+    let base_cfg = |store_file: &Path,
+                    profile_service: &str,
+                    client_scopes: Option<Value>,
+                    with_events: bool| {
+        let mut cfg = json!({
+            "bind": "127.0.0.1:0",
+            "grant_store": store_file,
+            "request_timeout_ms": 60000,
+            "allowed_hosts": ["gateway.example"],
+            "allowed_origins": [],
+            "verifier_profiles": [{
+                "local": true,
+                "opaque_default": true,
+                "advertised": true,
+                "service": profile_service,
+                "issuer": "https://gateway.example",
+                "resource": "https://gateway.example/mcp",
+                "subject": "owner",
+                "hosted_client": "dot",
+                "required_scopes": ["identity:read", "events:subscribe"]
+            }],
+            "authorization_server": {
+                "issuer": "https://gateway.example",
+                "client": {
+                    "id": "dot",
+                    "secret_file": dot_secret_file,
+                    "redirect_uris": ["https://dot.example/cb"]
+                },
+                "upstream": {
+                    "authorization_endpoint": format!("{}/auth", upstream.origin),
+                    "token_endpoint": format!("{}/token", upstream.origin),
+                    "client_id": "login",
+                    "redirect_uri": "https://gateway.example/oauth/callback",
+                    "verify": {
+                        "service": profile_service,
+                        "issuer": "https://provider.example/issuer",
+                        "resource": "https://gateway.example/mcp",
+                        "audience": "login",
+                        "subject": "owner",
+                        "hosted_client": "login",
+                        "introspection_url": format!("{}/introspect", upstream.origin),
+                        "introspection_client": "lookup",
+                        "client_secret_file": lookup_secret_file,
+                        "required_scopes": ["openid"],
+                        "timeout_ms": 5000,
+                        "root_certificate_file": upstream.roots_file
+                    }
+                },
+                "liveness": {
+                    "api_url": upstream.origin,
+                    "person": "owner",
+                    "group": "login.access@test",
+                    "canary_person": "canary",
+                    "token_file": liveness_token_file
+                }
+            },
+            "messaging": {
+                "xmsg": {
+                    "service": "xmsg-gateway",
+                    "expected_node": "bus",
+                    "daemon_uid": uid,
+                    "register_socket": reg,
+                    "agent_socket": agent
+                },
+                "manifest": {
+                    "reply_ttl_secs": 604800,
+                    "idempotency_ttl_secs": 86400,
+                    "svc_queue_cap": 1000,
+                    "dedup_lifetime_secs": 43200,
+                    "max_framed_bytes": 65536
+                },
+                "submission_timeout_ms": 20000,
+                "max_reservations": 1000,
+                "max_retained_bytes": 67108864
+            }
+        });
+        if let Some(scopes) = client_scopes {
+            cfg["authorization_server"]["client"]["scopes"] = scopes;
+        }
+        if with_events {
+            cfg["events"] = json!({
+                "key_file": events_key_file,
+                "grant_id": "dot-as",
+                "dispatch_timeout_ms": 16000
+            });
+        }
+        cfg
+    };
+
+    // 2a. Local binding `service` differs from `messaging.xmsg.service` (single-client, no peers).
+    let store_a = init_store("a.db", "gateway-binding");
+    let cfg_a = base_cfg(&store_a, "gateway-binding", None, false);
+    let file_a = dir.path().join("a.json");
+    private_file(&file_a, cfg_a.to_string().as_bytes());
+    assert!(
+        Serving::from_owner_file(&file_a).await.is_ok(),
+        "single-client config with differing binding service must still start"
+    );
+
+    // 2b. `client.scopes` omits `identity:read`.
+    let store_b = init_store("b.db", "xmsg-gateway");
+    let cfg_b = base_cfg(
+        &store_b,
+        "xmsg-gateway",
+        Some(json!(["events:subscribe"])),
+        false,
+    );
+    let file_b = dir.path().join("b.json");
+    private_file(&file_b, cfg_b.to_string().as_bytes());
+    assert!(
+        Serving::from_owner_file(&file_b).await.is_ok(),
+        "single-client config whose client.scopes omits identity:read must still start"
+    );
+
+    // 2c. `client.scopes` omits `events:subscribe` while Events is on.
+    let store_c = init_store("c.db", "xmsg-gateway");
+    let cfg_c = base_cfg(
+        &store_c,
+        "xmsg-gateway",
+        Some(json!(["identity:read"])),
+        true,
+    );
+    let file_c = dir.path().join("c.json");
+    private_file(&file_c, cfg_c.to_string().as_bytes());
+    assert!(
+        Serving::from_owner_file(&file_c).await.is_ok(),
+        "single-client config whose client.scopes omits events:subscribe with Events on must still start"
     );
 }

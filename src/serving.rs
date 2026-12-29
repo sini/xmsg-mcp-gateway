@@ -729,7 +729,8 @@ impl Serving {
         let mut event_workers = Vec::new();
         let mut attachment_metadata_for_diagnostic = None;
         let messaging = if let Some(messaging) = config.messaging {
-            let single_peer = messaging.xmsg.is_some() && messaging.peers.is_empty();
+            let has_peers = !messaging.peers.is_empty();
+            let single_peer = messaging.xmsg.is_some() && !has_peers;
             let mut xmsg_configs = Vec::new();
             if let Some(xmsg) = messaging.xmsg {
                 xmsg_configs.push(xmsg);
@@ -751,10 +752,11 @@ impl Serving {
                 {
                     return Err(ConfigurationError.into());
                 }
-                if verifier
-                    .local_services()
-                    .into_iter()
-                    .any(|service| !seen_services.contains(service))
+                if (has_peers || verifier.has_explicit_client_service())
+                    && verifier
+                        .local_services()
+                        .into_iter()
+                        .any(|service| !seen_services.contains(service))
                 {
                     return Err(ConfigurationError.into());
                 }

@@ -6722,3 +6722,291 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
     assert_eq!(refreshed.status, 200);
     assert_ne!(refreshed.body["refresh_token"].as_str().unwrap(), rt1);
 }
+
+#[tokio::test]
+async fn two_clients_events_subscribe_renew_and_deliver_with_server_tokens() {
+    static TRACE_BASELINE: std::sync::Once = std::sync::Once::new();
+    TRACE_BASELINE.call_once(crate::events_test_support::fixture::initialize_tracing_baseline);
+    use std::os::unix::fs::PermissionsExt;
+
+    let fake = super::test_provider::Fake::new();
+    let files = tempfile::tempdir().unwrap();
+    let file = |name: &str, data: &[u8]| {
+        let p = files.path().join(name);
+        std::fs::write(&p, data).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        p
+    };
+    let dot_secret_raw = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let gem_secret_raw = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let dot_secret = file("dot-secret", dot_secret_raw.as_bytes());
+    let gem_secret = file("gem-secret", gem_secret_raw.as_bytes());
+    let lookup = file("lookup", b"fixture-lookup");
+    let reader = file("reader", b"fixture-reader");
+    let key_file = file("events", &[7; 32]);
+    let db = files.path().join("state.db");
+
+    let dot_binding = Binding {
+        service: "gateway".into(),
+        issuer: "https://gateway.example".into(),
+        resource: "https://gateway.example/mcp".into(),
+        subject: "owner".into(),
+        hosted_client: "dot".into(),
+    };
+    let gem_binding = Binding {
+        service: "xmsg-gemini".into(),
+        issuer: "https://gateway.example".into(),
+        resource: "https://gateway.example/mcp".into(),
+        subject: "owner".into(),
+        hosted_client: "gemini".into(),
+    };
+    let mut store = Store::initialize(&db).unwrap();
+    store.enroll("dot-as", &dot_binding).unwrap();
+    store.set_enabled("dot-as", 1, true).unwrap();
+    store.enroll("gemini-as", &gem_binding).unwrap();
+    store.set_enabled("gemini-as", 1, true).unwrap();
+    store.migrate_profiles().unwrap();
+    store.migrate_custody().unwrap();
+    store.migrate_outbound().unwrap();
+    store.migrate_retirement().unwrap();
+    store.migrate_outbound_owner().unwrap();
+    let ev_key = crate::event_store::EventKey::load(&key_file).unwrap();
+    store.migrate_events(&ev_key).unwrap();
+    store.migrate_authorization_server().unwrap();
+    drop(store);
+
+    let config: Config = serde_json::from_value(json!({
+        "issuer": dot_binding.issuer,
+        "client": {
+            "id": "dot",
+            "secret_file": dot_secret,
+            "redirect_uris": ["https://dot.example/callback"]
+        },
+        "clients": [{
+            "id": "gemini",
+            "service": "xmsg-gemini",
+            "secret_file": gem_secret,
+            "redirect_uris": ["https://gemini.example/callback"]
+        }],
+        "upstream": {
+            "authorization_endpoint": format!("{}/auth", fake.origin),
+            "token_endpoint": format!("{}/token", fake.origin),
+            "client_id": "login",
+            "redirect_uri": "https://gateway.example/oauth/callback",
+            "verify": {
+                "service": "gateway",
+                "issuer": "https://provider.example/issuer",
+                "resource": dot_binding.resource,
+                "audience": "login",
+                "subject": "owner",
+                "hosted_client": "login",
+                "introspection_url": format!("{}/introspect", fake.origin),
+                "introspection_client": "lookup",
+                "client_secret_file": lookup,
+                "required_scopes": ["openid"],
+                "timeout_ms": 5000,
+                "root_certificate_file": fake.keys.roots
+            }
+        },
+        "liveness": {
+            "api_url": fake.origin,
+            "person": "owner",
+            "group": "login.access@test",
+            "canary_person": "canary",
+            "token_file": reader
+        }
+    }))
+    .unwrap();
+    let clock = Arc::new(TestClock(AtomicI64::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64,
+    )));
+    let server = Server::from_config(
+        config,
+        db.clone(),
+        dot_binding.clone(),
+        vec!["identity:read".into(), "events:subscribe".into()],
+        clock.clone(),
+    )
+    .unwrap();
+
+    let verifier_str = "p".repeat(43);
+    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(Sha256::digest(verifier_str.as_bytes()));
+    let dot_auth = server.local_authority_for("dot").unwrap();
+    let gem_auth = server.local_authority_for("gemini").unwrap();
+    let dot_code = server
+        .issue_code_for_client(
+            "dot",
+            &dot_auth,
+            "https://dot.example/callback",
+            &challenge,
+            "identity:read events:subscribe",
+            &dot_binding.resource,
+            clock.wall(),
+        )
+        .unwrap();
+    let gem_code = server
+        .issue_code_for_client(
+            "gemini",
+            &gem_auth,
+            "https://gemini.example/callback",
+            &challenge,
+            "identity:read events:subscribe",
+            &gem_binding.resource,
+            clock.wall(),
+        )
+        .unwrap();
+    let dot_basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("dot:{dot_secret_raw}"))
+    );
+    let gem_basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("gemini:{gem_secret_raw}"))
+    );
+    let dot_tok = server
+        .handle(
+            "/oauth/token",
+            "POST",
+            "",
+            Some(&dot_basic),
+            &format!(
+                "grant_type=authorization_code&code={dot_code}&redirect_uri=https%3A%2F%2Fdot.example%2Fcallback&code_verifier={verifier_str}"
+            ),
+        )
+        .await;
+    assert_eq!(dot_tok.status, 200);
+    let gem_tok = server
+        .handle(
+            "/oauth/token",
+            "POST",
+            "",
+            Some(&gem_basic),
+            &format!(
+                "grant_type=authorization_code&code={gem_code}&redirect_uri=https%3A%2F%2Fgemini.example%2Fcallback&code_verifier={verifier_str}"
+            ),
+        )
+        .await;
+    assert_eq!(gem_tok.status, 200);
+    let dot_at = dot_tok.body["access_token"].as_str().unwrap();
+    let gem_at = gem_tok.body["access_token"].as_str().unwrap();
+
+    let local_verifier = Arc::new(crate::auth::Verifier::local_only(server.clone(), true));
+    let dot_id = local_verifier.verify(dot_at).await.unwrap();
+    let gem_id = local_verifier.verify(gem_at).await.unwrap();
+    assert_eq!(dot_id.service(), "gateway");
+    assert_eq!(gem_id.service(), "xmsg-gemini");
+
+    let make_cb = || {
+        Arc::new(crate::events_test_support::Callback {
+            events: std::sync::Mutex::new(vec![]),
+            behaviors: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            secret: std::sync::Mutex::new(crate::events_test_support::secret(4)),
+            invalid: std::sync::atomic::AtomicUsize::new(0),
+        })
+    };
+    let cb_dot = make_cb();
+    let cb_gem = make_cb();
+    let dot_events = crate::events::Events::with_transport(
+        db.clone(),
+        ev_key.clone(),
+        local_verifier.clone(),
+        "dot-as".into(),
+        cb_dot.clone(),
+    );
+    let gem_events = crate::events::Events::with_transport(
+        db.clone(),
+        ev_key,
+        local_verifier,
+        "gemini-as".into(),
+        cb_gem.clone(),
+    );
+
+    let sub_dot_1 = dot_events
+        .subscribe(
+            &dot_id,
+            dot_at,
+            "bus",
+            "gateway@bus",
+            crate::events_test_support::request(),
+        )
+        .await
+        .unwrap();
+    let sub_gem_1 = gem_events
+        .subscribe(
+            &gem_id,
+            gem_at,
+            "bus",
+            "xmsg-gemini@bus",
+            crate::events_test_support::request(),
+        )
+        .await
+        .unwrap();
+    let mut dot_renew = crate::events_test_support::request();
+    dot_renew.cursor = Some(sub_dot_1["cursor"].as_str().unwrap().into());
+    dot_events
+        .subscribe(&dot_id, dot_at, "bus", "gateway@bus", dot_renew)
+        .await
+        .unwrap();
+    let mut gem_renew = crate::events_test_support::request();
+    gem_renew.cursor = Some(sub_gem_1["cursor"].as_str().unwrap().into());
+    gem_events
+        .subscribe(&gem_id, gem_at, "bus", "xmsg-gemini@bus", gem_renew)
+        .await
+        .unwrap();
+
+    let now = clock.wall();
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    for (ev_id, up_id, grant_id, mailbox, fp) in [
+        ("evt-dot", "up-dot", "dot-as", "gateway@bus", "fp-dot"),
+        (
+            "evt-gem",
+            "up-gem",
+            "gemini-as",
+            "xmsg-gemini@bus",
+            "fp-gem",
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO custody_items(bus,upstream_id,event_id,grant_id,grant_revision,mailbox,owner,origin,text,fingerprint,received_at,expires_at,held) VALUES ('bus',?1,?2,?3,2,?4,'owner','{}','retained',?5,?6,?7,1)",
+            rusqlite::params![up_id, ev_id, grant_id, mailbox, fp, now, now + 3600],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO event_occurrences(event_id) VALUES (?1)",
+            [ev_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO event_authorizations(event_id,acceptance_enabled,acceptance_ever_enabled,acceptance_class,dispatch_revision) VALUES (?1,1,1,'current',2)",
+            [ev_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO custody_outbox(event_id,state) VALUES (?1,'pending')",
+            [ev_id],
+        )
+        .unwrap();
+    }
+    drop(conn);
+
+    assert_eq!(
+        crate::event_dispatch::tick(&dot_events, "bus", "gateway@bus")
+            .await
+            .unwrap(),
+        crate::event_dispatch::Tick::Accepted
+    );
+    assert_eq!(cb_dot.events.lock().unwrap().len(), 1);
+    assert!(cb_gem.events.lock().unwrap().is_empty());
+
+    assert_eq!(
+        crate::event_dispatch::tick(&gem_events, "bus", "xmsg-gemini@bus")
+            .await
+            .unwrap(),
+        crate::event_dispatch::Tick::Accepted
+    );
+    assert_eq!(cb_gem.events.lock().unwrap().len(), 1);
+}

@@ -109,14 +109,14 @@ spec:
             {{ $primary := .Values.xmsg.principal -}}
             {{- $extras := .Values.xmsg.extraPrincipals | default list -}}
             {{- if $extras -}}
-            {{- if hasPrefix "svc:" $primary -}}
-            {{- fail "xmsg.principal must be a bare service name without svc: prefix" -}}
+            {{- if or (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$" $primary)) (eq $primary "xmsg") -}}
+            {{- fail (printf "xmsg.principal must be a valid bare xmsg service name when xmsg.extraPrincipals is set: %q" $primary) -}}
             {{- end -}}
             {{- $seen := dict $primary true -}}
             {{- printf "\n            - --leaf-principal\n            - %s" (printf "svc:%s" $primary | quote) -}}
             {{- range $extras -}}
-            {{- if or (not .) (hasPrefix "svc:" .) (regexMatch "\\s" .) -}}
-            {{- fail (printf "xmsg.extraPrincipals entries must be non-empty bare service names without svc: prefix or whitespace: %q" .) -}}
+            {{- if or (not (regexMatch "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$" .)) (eq . "xmsg") -}}
+            {{- fail (printf "xmsg.extraPrincipals entries must be valid bare xmsg service names: %q" .) -}}
             {{- end -}}
             {{- if hasKey $seen . -}}
             {{- fail (printf "xmsg.extraPrincipals contains duplicate or primary-matching principal %q" .) -}}

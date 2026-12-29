@@ -446,10 +446,17 @@ def run(chart):
         ("duplicate", '["xmsg-gemini","xmsg-gemini"]'),
         ("primary", json.dumps([primary])),
         ("svc-prefix", '["svc:xmsg-gemini"]'),
+        ("at-node", '["a@node"]'),
+        ("dot-slash", '["../x"]'),
+        ("leading-dash", '["--evil"]'),
+        ("dollar-paren", '["$(HOME)"]'),
     ]:
         r_bad = helm(chart, files[0], "--set-json", f"xmsg.extraPrincipals={bad_json}")
         if r_bad.returncode == 0:
             failed.setdefault("extra-principals", []).append(f"expected refusal for {bad_label}: {bad_json}")
+    r_bad_primary = helm(chart, files[0], "--set", "xmsg.principal=bad name", "--set-json", 'xmsg.extraPrincipals=["xmsg-gemini"]')
+    if r_bad_primary.returncode == 0:
+        failed.setdefault("extra-principals", []).append("expected refusal for invalid primary with extraPrincipals")
 
     return failed
 

@@ -111,7 +111,15 @@
       "properties": {
         "image": {"$ref": "#/definitions/image"},
         "principal": {"type": "string"},
-        "extraPrincipals": {"type": "array", "items": {"type": "string"}},
+        "extraPrincipals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 32,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$"
+          }
+        },
         "tls": {
           "type": "object",
           "additionalProperties": false,

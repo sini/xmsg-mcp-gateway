@@ -211,6 +211,12 @@ impl Verifier {
             .collect()
     }
 
+    pub(crate) fn has_explicit_client_service(&self) -> bool {
+        self.local
+            .as_ref()
+            .is_some_and(|local| local.server.has_explicit_client_service())
+    }
+
     pub(crate) fn local_services(&self) -> Vec<&str> {
         self.local
             .iter()
@@ -279,13 +285,10 @@ impl Verifier {
         self.profiles
             .iter()
             .all(|profile| profile.requires_scope(scope))
-            && self.local.as_ref().is_none_or(|local| {
-                local
-                    .server
-                    .clients
-                    .iter()
-                    .all(|client| client.scopes.iter().any(|s| s == scope))
-            })
+            && self
+                .local
+                .as_ref()
+                .is_none_or(|local| local.server.scopes.iter().any(|s| s == scope))
     }
 
     pub fn requires_scope_for_binding(
@@ -303,10 +306,7 @@ impl Verifier {
                 && profile.requires_scope(scope)
         }) || self.local.as_ref().is_some_and(|local| {
             local.server.bindings().iter().any(|b| b == binding)
-                && local
-                    .server
-                    .client_by_id(&binding.hosted_client)
-                    .is_some_and(|client| client.scopes.iter().any(|s| s == scope))
+                && local.server.scopes.iter().any(|s| s == scope)
         })
     }
 

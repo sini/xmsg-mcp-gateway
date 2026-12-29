@@ -206,6 +206,14 @@ impl Server {
         })
     }
 
+    pub(crate) fn has_explicit_client_service(&self) -> bool {
+        self.config
+            .client
+            .iter()
+            .chain(self.config.clients.iter())
+            .any(|client| client.service.is_some())
+    }
+
     pub(crate) fn bindings(&self) -> Vec<Binding> {
         self.clients
             .iter()
