@@ -477,3 +477,153 @@ async fn shutdown_is_not_delayed_by_accept_backoff() {
         started.elapsed().as_millis()
     );
 }
+
+async fn read_http_response(socket: &mut TcpStream) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let header_end = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "connection closed before response completed");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let headers = String::from_utf8_lossy(&buf[..header_end]);
+    assert!(
+        headers.starts_with("HTTP/1.1 200 OK"),
+        "unexpected response: {headers}"
+    );
+    let content_length: usize = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap();
+    while buf.len() < header_end + content_length {
+        let n = tokio::time::timeout(Duration::from_secs(2), socket.read(&mut chunk))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 0, "connection closed mid-body");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+async fn wait_for_close(socket: &mut TcpStream) {
+    let mut byte = [0u8; 1];
+    tokio::time::timeout(Duration::from_secs(2), async {
+        match socket.read(&mut byte).await {
+            Ok(0) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            other => panic!("expected idle/timeout close, got {other:?}"),
+        }
+    })
+    .await
+    .expect("connection did not close within header timeout");
+}
+
+#[tokio::test]
+async fn idle_keep_alive_close_logs_debug_while_partial_headers_log_warn() {
+    let mut fixture = Fixture::new();
+    fixture.config["header_read_timeout_ms"] = serde_json::json!(200);
+    fixture::private_file(
+        &fixture.config_file,
+        &serde_json::to_vec(&fixture.config).unwrap(),
+    );
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_xmsg-mcp-gateway"))
+        .args(["serve", "--config"])
+        .arg(&fixture.config_file)
+        .env("RUST_LOG", "gateway_transport=debug")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let address = ready.strip_prefix("serving MCP at ").unwrap();
+
+    // 1. One completed HTTP/1.1 request followed by idle keep-alive -> DEBUG, no WARN.
+    let mut idle_sock = TcpStream::connect(address).await.unwrap();
+    idle_sock
+        .write_all(
+            b"GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: gateway.example\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    read_http_response(&mut idle_sock).await;
+    wait_for_close(&mut idle_sock).await;
+
+    // 2. One completed HTTP/1.1 request followed by a partial second request -> WARN.
+    let mut partial_second = TcpStream::connect(address).await.unwrap();
+    partial_second
+        .write_all(
+            b"GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: gateway.example\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    read_http_response(&mut partial_second).await;
+    partial_second
+        .write_all(b"POST /mcp HTTP/1.1\r\nHost: gateway.example\r\n")
+        .await
+        .unwrap();
+    wait_for_close(&mut partial_second).await;
+
+    // 3. Partial first request -> WARN.
+    let mut partial_first = TcpStream::connect(address).await.unwrap();
+    partial_first
+        .write_all(b"POST /mcp HTTP/1.1\r\nHost: gateway.example\r\n")
+        .await
+        .unwrap();
+    wait_for_close(&mut partial_first).await;
+
+    child.kill().await.unwrap();
+    child.wait().await.unwrap();
+    let mut logs = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut logs)
+        .await
+        .unwrap();
+
+    let warn_refused: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("WARN") && line.contains("transport refused"))
+        .collect();
+    assert_eq!(
+        warn_refused.len(),
+        2,
+        "expected exactly 2 WARN transport refused lines (partial first + partial second): {logs}"
+    );
+    let debug_idle: Vec<_> = logs
+        .lines()
+        .filter(|line| {
+            line.contains("DEBUG")
+                && line.contains("idle connection closed")
+                && line.contains("HeaderReadTimeout")
+        })
+        .collect();
+    assert_eq!(
+        debug_idle.len(),
+        1,
+        "expected exactly 1 DEBUG idle connection closed line: {logs}"
+    );
+}

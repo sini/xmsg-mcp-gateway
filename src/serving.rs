@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -493,6 +493,7 @@ pub struct ConnectionCapacityRefusal;
 struct CountedConnection {
     socket: TcpStream,
     bytes_read: Arc<AtomicU64>,
+    idle_after_request: Arc<AtomicBool>,
 }
 
 impl AsyncRead for CountedConnection {
@@ -505,10 +506,42 @@ impl AsyncRead for CountedConnection {
         let before = buf.filled().len();
         let result = Pin::new(&mut this.socket).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = result {
-            this.bytes_read
-                .fetch_add((buf.filled().len() - before) as u64, Ordering::Relaxed);
+            let read = (buf.filled().len() - before) as u64;
+            if read > 0 {
+                this.bytes_read.fetch_add(read, Ordering::Relaxed);
+                this.idle_after_request.store(false, Ordering::Release);
+            }
         }
         result
+    }
+}
+
+#[derive(Clone)]
+struct IdleTrackingService<S> {
+    inner: S,
+    idle_after_request: Arc<AtomicBool>,
+}
+
+impl<S, Req> hyper::service::Service<Req> for IdleTrackingService<S>
+where
+    S: hyper::service::Service<Req>,
+    S::Future: Send + 'static,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future =
+        Pin<Box<dyn std::future::Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn call(&self, req: Req) -> Self::Future {
+        let fut = self.inner.call(req);
+        let idle = self.idle_after_request.clone();
+        Box::pin(async move {
+            let result = fut.await;
+            if result.is_ok() {
+                idle.store(true, Ordering::Release);
+            }
+            result
+        })
     }
 }
 
@@ -967,13 +1000,18 @@ impl Serving {
                         builder.timer(hyper_util::rt::TokioTimer::new());
                         builder.header_read_timeout(deadline);
                         let bytes_read = Arc::new(AtomicU64::new(0));
+                        let idle_after_request = Arc::new(AtomicBool::new(false));
                         let stream = CountedConnection {
                             socket,
                             bytes_read: bytes_read.clone(),
+                            idle_after_request: idle_after_request.clone(),
                         };
                         let connection = builder.serve_connection(
                             hyper_util::rt::TokioIo::new(stream),
-                            hyper_util::service::TowerToHyperService::new(router),
+                            IdleTrackingService {
+                                inner: hyper_util::service::TowerToHyperService::new(router),
+                                idle_after_request: idle_after_request.clone(),
+                            },
                         ).with_upgrades();
                         tokio::pin!(connection);
                         let outcome = tokio::select! {
@@ -988,6 +1026,8 @@ impl Serving {
                             let reason = HeaderReadTimeout;
                             if bytes_read == 0 {
                                 tracing::debug!(target: "gateway_transport", reason = ?reason, %peer, bytes_read, "empty connection timed out");
+                            } else if idle_after_request.load(Ordering::Acquire) {
+                                tracing::debug!(target: "gateway_transport", reason = ?reason, %peer, bytes_read, "idle connection closed");
                             } else {
                                 tracing::warn!(target: "gateway_transport", reason = ?reason, %peer, bytes_read, "transport refused");
                             }

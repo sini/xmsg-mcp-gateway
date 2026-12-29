@@ -437,17 +437,18 @@ coalescing over-estimate. A failure to persist that observation exits visibly.
 `header_read_timeout_ms` defaults to 5000 and accepts integers from 1 through
 60000. Each HTTP/1 request must complete its headers within this absolute deadline;
 receiving another byte does not renew it. Expiry closes the connection. If the
-gateway has received bytes on that connection, it logs a WARN with the
-`HeaderReadTimeout` reason, the remote socket address (`peer`) and the total
-bytes read on the connection (`bytes_read`). Connections that close or time
-out before sending any bytes are logged at DEBUG. Set
+gateway has received incomplete request headers on that connection (either on a first
+request or after a completed request), it logs a WARN with the `HeaderReadTimeout`
+reason, the remote socket address (`peer`) and the total bytes read on the
+connection (`bytes_read`). Connections that close or time out before sending any
+bytes, or that time out while idle between completed keep-alive requests with no
+bytes sent for a next request, are logged at DEBUG (`empty connection timed out`,
+`empty connection closed`, or `idle connection closed`). Set
 `RUST_LOG=gateway_transport=debug` to see those events on stderr.
 Completed headers release the
 deadline, so it does not limit request body delivery or response work. Hyper
 re-arms it for the next request, bounding idle keep-alive with the same setting
-rather than a separate idle deadline. A reused connection that idles past the
-next header deadline also logs this WARN, with the total bytes read on that
-connection.
+rather than a separate idle deadline.
 
 `cargo test --test header_timeout` exercises this bound through the real CLI and
 listener, including a delayed-body positive control. Run
