@@ -70,7 +70,7 @@ unknown keys and wrong types at render time.
 | `store.preMigrate[]` | `[]` | Init containers, verbatim, before the migrations (for example a backup). |
 | `xmsg.image.repository`, `tag`, `digest` | `ghcr.io/sini/xmsg`, `latest`, `""` | The leaf sidecar's image. |
 | `xmsg.principal` | `""` (required) | The leaf principal and `messaging.xmsg.service`. |
-| `xmsg.extraPrincipals[]` | `[]` | Additional bare service names for a multi-service leaf (`r15`+); when non-empty, every `--leaf-principal` (including `xmsg.principal`) is emitted as `svc:<name>`, while `messaging.xmsg.service` stays bare. Requires a gateway build with multi-service `xmsg` client support. |
+| `xmsg.extraPrincipals[]` | `[]` | Additional bare service names for a multi-service leaf (`r17` / `392bb91c` or later with `leaf_bind_v1`); when non-empty, every `--leaf-principal` (including `xmsg.principal`) is emitted as `svc:<name>`, while `messaging.xmsg.service` stays bare. Upgrade the leaf sidecar before the gateway when enabling multiple principals (single-principal deployments keep working against older leaves such as `eac9136`). |
 | `xmsg.tls.existingSecret` | `""` (required) | The leaf's `kubernetes.io/tls` federation identity. |
 | `xmsg.peers` | unset | The hubs map, written as `{"peers": ...}`. |
 | `xmsg.peersBundle` | unset | The complete `peers.json` text (with `reverse_observe` if any), written verbatim. Not with `xmsg.peers`. |

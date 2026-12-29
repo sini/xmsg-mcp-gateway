@@ -400,7 +400,7 @@ async fn mcp_leaf_send_reply_enters_owned_custody_with_attested_origin() {
                 "address": format!("{session_id}@hub.fixture"),
                 "harness": "claude",
                 "kind": "instance",
-                "label": "hub-work",
+                "label": "workspace",
                 "node": "hub.fixture",
                 "status": "live",
                 "user": "hub"

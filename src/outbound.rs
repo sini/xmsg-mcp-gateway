@@ -2220,10 +2220,10 @@ mod reservation_time_tests {
             .find_map(|line| line.strip_prefix("revision = "))
             .expect("missing reviewed xmsg revision");
         assert_eq!(
-            revision, "\"6aac4a3d46aa27dd7f18fad03f04299113233208\"",
+            revision, "\"392bb91ccfb5f9a446f5dc6d1c3ed3c48176f093\"",
             "review the node's idempotency retention boundary after a pin change"
         );
-        // Reviewed xmsg 6aac4a3d storage.rs retains keys through their final TTL tick (`created_at < cutoff`).
+        // Reviewed xmsg 392bb91c storage.rs retains keys through their final TTL tick (`created_at < cutoff`).
         for nanos in [1, 999_999_999] {
             for ttl in [1, 86_400] {
                 let (created_at, retry_until) =

@@ -200,6 +200,11 @@ impl Prepared {
     }
     #[allow(dead_code)]
     pub async fn launch_leaf(self, binary: &Path) -> Node {
+        let principal = self.config.service.clone();
+        self.launch_multi_service_leaf(binary, &[&principal]).await
+    }
+    #[allow(dead_code)]
+    pub async fn launch_multi_service_leaf(self, binary: &Path, principals: &[&str]) -> Node {
         let notify =
             tokio::net::UnixDatagram::bind(self.temp.path().join("run/notify.sock")).unwrap();
         let mut launch = command(
@@ -210,9 +215,13 @@ impl Prepared {
             self.reply_ttl_secs,
             self.max_body_bytes,
         );
+        launch.args(["--leaf", "--listen", "127.0.0.1:0"]);
+        for principal in principals {
+            launch
+                .arg("--leaf-principal")
+                .arg(format!("svc:{principal}"));
+        }
         launch
-            .args(["--leaf", "--listen", "127.0.0.1:0", "--leaf-principal"])
-            .arg(format!("svc:{}", self.config.service))
             .arg("--leaf-register-sock")
             .arg(&self.config.register_socket)
             .arg("--peers-file")
@@ -320,6 +329,9 @@ fn command(
         .env_clear()
         .env("HOME", directory)
         .env("XDG_RUNTIME_DIR", &run)
+        .env("XDG_CONFIG_HOME", directory.join("xdg-config"))
+        .env("XDG_STATE_HOME", directory.join("xdg-state"))
+        .env("XDG_DATA_HOME", directory.join("xdg-data"))
         .env("RUST_LOG", "warn")
         .arg("serve")
         .arg("--reply-ttl")
@@ -457,6 +469,41 @@ impl Node {
     pub fn stop(&mut self) {
         let _ = self.child.kill();
         self.child.wait().unwrap();
+    }
+    #[allow(dead_code)]
+    pub async fn restart_multi_service_leaf(&mut self, binary: &Path, principals: &[&str]) {
+        self.stop();
+        for name in ["register.sock", "agent.sock", "http.sock"] {
+            let socket = self._temp.path().join("run").join(name);
+            if socket.exists() {
+                fs::remove_file(socket).unwrap();
+            }
+        }
+        let mut launch = command(
+            binary,
+            self._temp.path(),
+            None,
+            true,
+            self.reply_ttl_secs,
+            self.max_body_bytes,
+        );
+        launch.args(["--leaf", "--listen", "127.0.0.1:0"]);
+        for principal in principals {
+            launch
+                .arg("--leaf-principal")
+                .arg(format!("svc:{principal}"));
+        }
+        launch
+            .arg("--leaf-register-sock")
+            .arg(&self.config.register_socket)
+            .arg("--peers-file")
+            .arg(self._temp.path().join("peers.json"));
+        self.child = launch.spawn().unwrap();
+        self.ready().await;
+    }
+    #[allow(dead_code)]
+    pub fn temp_path(&self) -> &Path {
+        self._temp.path()
     }
     pub async fn restart(&mut self, binary: &Path) {
         self.stop();
