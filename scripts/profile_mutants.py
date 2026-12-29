@@ -298,7 +298,7 @@ CASES = [
         "serving_profiles",
         "one_endpoint_selects_two_profiles_and_advertises_both_issuers",
         "tests/serving_profiles.rs",
-        (Edit("src/serving.rs", "if !custody_selected {", "if false {"),),
+        (Edit("src/serving.rs", "if !custody_selected || !mailbox_read_enabled(app, identity) {", "if !mailbox_read_enabled(app, identity) {"),),
     ),
     Case(
         "custody-denial",

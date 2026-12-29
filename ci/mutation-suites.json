@@ -1152,7 +1152,7 @@
         "^g5-events RED 33\\-tool\\-scopes\\-profile\\-red:",
         "^g5-events GREEN 33\\-tool\\-scopes\\-profile\\-restored$"
       ],
-      "script_sha256": "b97af8cf3c1ff1e9d2b9c0ddb17664a2a138bcdb724fd1e4972c67bd8382d655"
+      "script_sha256": "404e6995afcdf2761ed194ce52363949fe8e1420fff62d9942f8d4017e93ada0"
     },
     {
       "id": "attachments",

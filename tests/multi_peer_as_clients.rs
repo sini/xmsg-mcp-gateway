@@ -1205,7 +1205,6 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
         "dot_inbox3 missing msg-dot-1: {dot_inbox3}"
     );
 
-    // 5. Two clients omitting `service` on the same service are still allowed (unchanged).
     drop(router2);
     drop(serving2);
 }
