@@ -811,7 +811,11 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
     )
     .await;
     assert_eq!(st_dr, StatusCode::OK, "dot reply failed: {dot_reply_res}");
-    assert_ne!(dot_reply_res["result"]["isError"], json!(true), "{dot_reply_res}");
+    assert_ne!(
+        dot_reply_res["result"]["isError"],
+        json!(true),
+        "{dot_reply_res}"
+    );
 
     let (st_gr, gem_reply_res) = mcp_call(
         &router,
@@ -820,8 +824,16 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
         json!({"message_id": "msg-gem-1", "text": "ack gem", "request_id": "req-gem-reply-1"}),
     )
     .await;
-    assert_eq!(st_gr, StatusCode::OK, "gemini reply failed: {gem_reply_res}");
-    assert_ne!(gem_reply_res["result"]["isError"], json!(true), "{gem_reply_res}");
+    assert_eq!(
+        st_gr,
+        StatusCode::OK,
+        "gemini reply failed: {gem_reply_res}"
+    );
+    assert_ne!(
+        gem_reply_res["result"]["isError"],
+        json!(true),
+        "{gem_reply_res}"
+    );
 
     let (st_dot_cross_reply, dot_cross_reply) = mcp_call(
         &router,
@@ -831,7 +843,8 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
     )
     .await;
     assert_eq!(
-        st_dot_cross_reply, StatusCode::FORBIDDEN,
+        st_dot_cross_reply,
+        StatusCode::FORBIDDEN,
         "dot replying to gemini msg must be refused: {dot_cross_reply}"
     );
     let (st_gem_cross_reply, gem_cross_reply) = mcp_call(
@@ -842,7 +855,8 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
     )
     .await;
     assert_eq!(
-        st_gem_cross_reply, StatusCode::FORBIDDEN,
+        st_gem_cross_reply,
+        StatusCode::FORBIDDEN,
         "gemini replying to dot msg must be refused: {gem_cross_reply}"
     );
 
@@ -944,11 +958,23 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
     }))
     .unwrap();
     let dot_sub = dot_events
-        .subscribe(&dot_ev_id, "fixture-dot", "bus", "xmsg-gateway@bus", dot_sub_req)
+        .subscribe(
+            &dot_ev_id,
+            "fixture-dot",
+            "bus",
+            "xmsg-gateway@bus",
+            dot_sub_req,
+        )
         .await
         .unwrap();
     let gem_sub = gem_events
-        .subscribe(&gem_ev_id, "fixture-gem", "bus", "xmsg-gemini@bus", gem_sub_req)
+        .subscribe(
+            &gem_ev_id,
+            "fixture-gem",
+            "bus",
+            "xmsg-gemini@bus",
+            gem_sub_req,
+        )
         .await
         .unwrap();
     assert_ne!(dot_sub["id"], gem_sub["id"]);
@@ -962,7 +988,13 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
     .unwrap();
     assert!(
         dot_events
-            .subscribe(&dot_ev_id, "fixture-dot", "bus", "xmsg-gateway@bus", dot_with_gem_cursor)
+            .subscribe(
+                &dot_ev_id,
+                "fixture-dot",
+                "bus",
+                "xmsg-gateway@bus",
+                dot_with_gem_cursor
+            )
             .await
             .is_err(),
         "dot must not accept gemini's event cursor"
@@ -1031,7 +1063,11 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
         dot_ref_q.query().unwrap(),
     )
     .await;
-    assert_eq!(st_dot_ref, StatusCode::OK, "dot refresh after restart failed: {dot_ref_body}");
+    assert_eq!(
+        st_dot_ref,
+        StatusCode::OK,
+        "dot refresh after restart failed: {dot_ref_body}"
+    );
     let dot_at2 = serde_json::from_str::<Value>(&dot_ref_body).unwrap()["access_token"]
         .as_str()
         .unwrap()
@@ -1049,8 +1085,20 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
     {
         let conn = rusqlite::Connection::open(&store_file).unwrap();
         for (ev_id, up_id, grant_id, mailbox, fp) in [
-            ("evt-dot-buf", "up-dot-buf", "dot-as", "xmsg-gateway@bus", "fp-dot-buf"),
-            ("evt-gem-buf", "up-gem-buf", "gemini-as", "xmsg-gemini@bus", "fp-gem-buf"),
+            (
+                "evt-dot-buf",
+                "up-dot-buf",
+                "dot-as",
+                "xmsg-gateway@bus",
+                "fp-dot-buf",
+            ),
+            (
+                "evt-gem-buf",
+                "up-gem-buf",
+                "gemini-as",
+                "xmsg-gemini@bus",
+                "fp-gem-buf",
+            ),
         ] {
             conn.execute(
                 "INSERT INTO custody_items(
@@ -1105,15 +1153,18 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        dot_attempted =
-            dot_state != "held" && (dot_attempts > 0 || dot_err.is_some() || dot_state != "pending");
+        dot_attempted = dot_state != "held"
+            && (dot_attempts > 0 || dot_err.is_some() || dot_state != "pending");
         gem_held = gem_state == "held" && gem_attempts == 0;
         if dot_attempted && gem_held {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert!(gem_held, "disabled gemini buffered event must move to held with 0 attempts");
+    assert!(
+        gem_held,
+        "disabled gemini buffered event must move to held with 0 attempts"
+    );
     assert!(
         dot_attempted,
         "live dot event worker must still process dot's buffered event: {last_dot:?}"
