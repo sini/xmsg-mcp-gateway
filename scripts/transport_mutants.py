@@ -16,9 +16,9 @@ CASES = [
     ),
     (
         "principals",
-        "src/fed.rs",
-        "&& !peer_cfg.principals.is_empty()",
-        "&& false",
+        "src/pairing/auth.rs",
+        "                    && self.principal_admitted(resource)",
+        "                    && true",
         "federation_requires_the_approved_service_principal",
     ),
     (
