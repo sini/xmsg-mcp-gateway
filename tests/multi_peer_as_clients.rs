@@ -999,17 +999,43 @@ async fn two_static_as_clients_isolate_peers_through_oauth_refresh_restart_and_g
             .is_err(),
         "dot must not accept gemini's event cursor"
     );
-    // Each peer's inbox reports its own active subscription.
-    let (_, dot_inbox_ev) = mcp_call(&router, &dot_at, "xmsg_inbox", json!({})).await;
-    assert_eq!(
-        dot_inbox_ev["result"]["structuredContent"]["events_status"]["subscription"]["state"],
-        "active"
+    // Subscription state/delivery with server-issued tokens is covered in
+    // src/authorization_server/tests.rs::two_clients_events_subscribe_renew_and_deliver_with_server_tokens.
+    // Default-scope client still sees Events in initialize capabilities and 200 OK on events/list.
+    let (st_init, _, init_body) = http_req(
+        router.clone(),
+        "POST",
+        "/mcp",
+        vec![
+            ("authorization", &format!("Bearer {dot_at}")),
+            ("content-type", "application/json"),
+            ("accept", "application/json"),
+            ("mcp-protocol-version", "2025-11-25"),
+        ],
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}).to_string(),
+    )
+    .await;
+    assert_eq!(st_init, StatusCode::OK);
+    let init_json: Value = serde_json::from_str(&init_body).unwrap();
+    assert!(
+        init_json["result"]["capabilities"]["tools"].is_object()
+            && init_json["result"]["capabilities"]["events"].is_object(),
+        "default-scope client must advertise events capability: {init_json}"
     );
-    let (_, gem_inbox_ev) = mcp_call(&router, &gem_at, "xmsg_inbox", json!({})).await;
-    assert_eq!(
-        gem_inbox_ev["result"]["structuredContent"]["events_status"]["subscription"]["state"],
-        "active"
-    );
+    let (st_ev_list, _, _) = http_req(
+        router.clone(),
+        "POST",
+        "/mcp",
+        vec![
+            ("authorization", &format!("Bearer {dot_at}")),
+            ("content-type", "application/json"),
+            ("accept", "application/json"),
+            ("mcp-protocol-version", "2025-11-25"),
+        ],
+        &json!({"jsonrpc":"2.0","id":2,"method":"events/list","params":{}}).to_string(),
+    )
+    .await;
+    assert_eq!(st_ev_list, StatusCode::OK);
 
     // 2. Refresh keeps each token on its own service.
     let mut ref_q = reqwest::Url::parse("https://form.invalid").unwrap();
@@ -1664,6 +1690,33 @@ async fn startup_refuses_unmatched_client_service_and_duplicate_explicit_service
             .is_err(),
         "two implicit clients with Events must be refused"
     );
+
+    // 6. One client with an explicit service that matches no session -> refused.
+    let mut single_explicit_unmatched = cfg.clone();
+    single_explicit_unmatched["grant_store"] = json!(primary_store_file);
+    single_explicit_unmatched["verifier_profiles"][0]["service"] = json!("xmsg-gemini");
+    single_explicit_unmatched["authorization_server"]["upstream"]["verify"]["service"] =
+        json!("xmsg-gemini");
+    single_explicit_unmatched["authorization_server"]["client"]["service"] = json!("xmsg-gemini");
+    single_explicit_unmatched["authorization_server"]
+        .as_object_mut()
+        .unwrap()
+        .remove("clients");
+    single_explicit_unmatched["messaging"]
+        .as_object_mut()
+        .unwrap()
+        .remove("peers");
+    let single_explicit_file = dir.path().join("single-explicit-unmatched.json");
+    private_file(
+        &single_explicit_file,
+        single_explicit_unmatched.to_string().as_bytes(),
+    );
+    assert!(
+        Serving::from_owner_file(&single_explicit_file)
+            .await
+            .is_err(),
+        "one client with an explicit service matching no session must be refused"
+    );
 }
 
 #[tokio::test]
@@ -1949,6 +2002,52 @@ async fn per_client_scopes_limit_tools_independently_of_server_scopes() {
             st,
             StatusCode::FORBIDDEN,
             "identity:read client must be refused on {tool}: {st} {body}"
+        );
+    }
+
+    // Clients without events:subscribe must not see events capability in initialize and must be refused on events/list.
+    for (label, tok) in [("send-only", &dot_at), ("identity:read", &gem_at)] {
+        let auth = format!("Bearer {tok}");
+        let (st_init, _, init_body) = http_req(
+            router.clone(),
+            "POST",
+            "/mcp",
+            vec![
+                ("authorization", &auth),
+                ("content-type", "application/json"),
+                ("accept", "application/json"),
+                ("mcp-protocol-version", "2025-11-25"),
+            ],
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}).to_string(),
+        )
+        .await;
+        assert_eq!(st_init, StatusCode::OK, "{label} initialize: {init_body}");
+        let init_json: Value = serde_json::from_str(&init_body).unwrap();
+        assert!(
+            init_json["result"]["capabilities"]["tools"].is_object(),
+            "{label} initialize missing tools capability: {init_json}"
+        );
+        assert!(
+            init_json["result"]["capabilities"].get("events").is_none(),
+            "{label} client without events:subscribe must not advertise events capability: {init_json}"
+        );
+        let (st_list, _, list_body) = http_req(
+            router.clone(),
+            "POST",
+            "/mcp",
+            vec![
+                ("authorization", &auth),
+                ("content-type", "application/json"),
+                ("accept", "application/json"),
+                ("mcp-protocol-version", "2025-11-25"),
+            ],
+            &json!({"jsonrpc":"2.0","id":2,"method":"events/list","params":{}}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            st_list,
+            StatusCode::FORBIDDEN,
+            "{label} client without events:subscribe must be refused on events/list: {list_body}"
         );
     }
 }

@@ -752,9 +752,7 @@ impl Serving {
                 {
                     return Err(ConfigurationError.into());
                 }
-                if (has_peers
-                    || verifier.has_explicit_client_service()
-                    || verifier.local_client_count() > 1)
+                if (has_peers || verifier.has_explicit_client_service())
                     && verifier
                         .local_services()
                         .into_iter()
@@ -2105,7 +2103,13 @@ async fn mcp_request(
         "initialize" => match serde_json::from_value::<Initialize>(rpc.params) {
             Ok(init) => {
                 json!({"protocolVersion": if VERSIONS.contains(&init.protocol_version.as_str()) { init.protocol_version.as_str() } else { VERSIONS[2] },
-                "capabilities": if app.resolve_peer_events(&identity, &grant).is_some() { json!({"tools":{},"events":{}}) } else { json!({"tools":{}}) },"serverInfo":{"name":"xmsg-mcp-gateway","version":env!("CARGO_PKG_VERSION")}})
+                "capabilities": if app.resolve_peer_events(&identity, &grant).is_some()
+                    && app.verifier.requires_scope_for(&identity, "events:subscribe")
+                {
+                    json!({"tools":{},"events":{}})
+                } else {
+                    json!({"tools":{}})
+                },"serverInfo":{"name":"xmsg-mcp-gateway","version":env!("CARGO_PKG_VERSION")}})
             }
             Err(_) => return rpc_error(&id, -32602, "Invalid params"),
         },
@@ -2577,6 +2581,12 @@ async fn mcp_request(
             let (bus, mailbox) = peer_session.session.custody_scope();
             let result = match rpc.method.as_str() {
                 "events/list" => {
+                    if !app
+                        .verifier
+                        .requires_scope_for(&identity, "events:subscribe")
+                    {
+                        return StatusCode::FORBIDDEN.into_response();
+                    }
                     match serde_json::from_value::<EventList>(rpc.params) {
                         Ok(parameters) if parameters.cursor.is_none() => {}
                         _ => return rpc_error(&id, -32602, "Invalid params"),

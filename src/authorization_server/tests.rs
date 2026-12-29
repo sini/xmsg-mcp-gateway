@@ -6569,7 +6569,7 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     conf_no_secret.clients.push(ClientConfig {
         id: "no-cred-conf".into(),
-        service: None,
+        service: Some("xmsg-no-cred-conf".into()),
         secret_file: None,
         redirect_uris: vec!["https://cli.example/callback".into()],
         scopes: vec![],
@@ -6593,7 +6593,7 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     no_cred_non_rot.clients.push(ClientConfig {
         id: "no-cred-pub".into(),
-        service: None,
+        service: Some("xmsg-no-cred-pub".into()),
         secret_file: None,
         redirect_uris: vec!["https://cli.example/callback".into()],
         scopes: vec![],
@@ -6617,7 +6617,7 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     bad_config.clients.push(ClientConfig {
         id: "public-cli".into(),
-        service: None,
+        service: Some("xmsg-pub-non-rot".into()),
         secret_file: Some(pub_secret.clone()),
         redirect_uris: vec!["https://cli.example/callback".into()],
         scopes: vec![],
