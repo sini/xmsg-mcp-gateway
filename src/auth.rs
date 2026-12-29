@@ -207,7 +207,14 @@ impl Verifier {
                 subject: profile.config.subject.clone(),
                 hosted_client: profile.config.hosted_client.clone(),
             })
-            .chain(self.local.iter().map(|local| local.server.binding.clone()))
+            .chain(self.local.iter().flat_map(|local| local.server.bindings()))
+            .collect()
+    }
+
+    pub(crate) fn local_services(&self) -> Vec<&str> {
+        self.local
+            .iter()
+            .flat_map(|local| local.server.clients.iter().map(|c| c.service.as_str()))
             .collect()
     }
 
@@ -272,10 +279,13 @@ impl Verifier {
         self.profiles
             .iter()
             .all(|profile| profile.requires_scope(scope))
-            && self
-                .local
-                .as_ref()
-                .is_none_or(|local| local.server.scopes.iter().any(|s| s == scope))
+            && self.local.as_ref().is_none_or(|local| {
+                local
+                    .server
+                    .clients
+                    .iter()
+                    .all(|client| client.scopes.iter().any(|s| s == scope))
+            })
     }
 
     pub fn requires_scope_for_binding(
@@ -292,7 +302,11 @@ impl Verifier {
                 && config.hosted_client == binding.hosted_client
                 && profile.requires_scope(scope)
         }) || self.local.as_ref().is_some_and(|local| {
-            &local.server.binding == binding && local.server.scopes.iter().any(|s| s == scope)
+            local.server.bindings().iter().any(|b| b == binding)
+                && local
+                    .server
+                    .client_by_id(&binding.hosted_client)
+                    .is_some_and(|client| client.scopes.iter().any(|s| s == scope))
         })
     }
 
@@ -307,7 +321,11 @@ impl Verifier {
                 && config.audience.as_deref().unwrap_or(&config.resource) == identity.audience
                 && profile.requires_scope(scope)
         }) || self.local.as_ref().is_some_and(|local| {
-            local.matches(identity) && local.server.scopes.iter().any(|s| s == scope)
+            local.matches(identity)
+                && local
+                    .server
+                    .client_by_id(&identity.hosted_client)
+                    .is_some_and(|client| client.scopes.iter().any(|s| s == scope))
         })
     }
 
@@ -571,11 +589,11 @@ impl LocalProfile {
     }
     fn identity(
         &self,
+        binding: &crate::grants::Binding,
         expires: i64,
         family: Option<String>,
         admission: Option<crate::grants::Authorization>,
     ) -> VerifiedIdentity {
-        let binding = &self.server.binding;
         VerifiedIdentity {
             service: binding.service.clone(),
             issuer: binding.issuer.clone(),
@@ -590,7 +608,9 @@ impl LocalProfile {
         }
     }
     fn matches(&self, identity: &VerifiedIdentity) -> bool {
-        let b = &self.server.binding;
+        let Some(b) = self.server.binding_for_client(&identity.hosted_client) else {
+            return false;
+        };
         b.service == identity.service
             && b.issuer == identity.issuer
             && b.resource == identity.resource
@@ -605,7 +625,12 @@ impl LocalProfile {
         if login.subject() != self.server.binding.subject {
             return Err(Error::InvalidToken);
         }
-        Ok(self.identity(self.server.clock.wall() + 60, None, None))
+        Ok(self.identity(
+            &self.server.binding,
+            self.server.clock.wall() + 60,
+            None,
+            None,
+        ))
     }
     pub(crate) fn admit(
         &self,
@@ -616,7 +641,12 @@ impl LocalProfile {
             .server
             .admit_in_store(store, token)
             .map_err(local_error)?;
+        let binding = self
+            .server
+            .binding_for_client(&admitted.client_id)
+            .ok_or(Error::InvalidToken)?;
         let mut identity = self.identity(
+            &binding,
             admitted.expires,
             Some(admitted.family),
             Some(admitted.authority.clone()),
@@ -626,7 +656,11 @@ impl LocalProfile {
     }
     pub(crate) fn verify_family(&self, id: &str) -> Result<VerifiedIdentity, Error> {
         let (family, expires) = self.server.verify_family(id).map_err(local_error)?;
-        Ok(self.identity(expires, Some(family.id), None))
+        let binding = self
+            .server
+            .binding_for_client(&family.client)
+            .ok_or(Error::InvalidToken)?;
+        Ok(self.identity(&binding, expires, Some(family.id), None))
     }
 }
 impl Verifier {
@@ -635,17 +669,19 @@ impl Verifier {
         server: Arc<crate::authorization_server::Server>,
         advertised: bool,
     ) -> Result<Self, Error> {
+        let server_bindings = server.bindings();
         if self.local.is_some()
             || self.opaque_default.is_some()
             || self
                 .bindings()
                 .iter()
-                .any(|binding| binding == &server.binding)
+                .any(|binding| server_bindings.iter().any(|sb| sb == binding))
             || self.profiles.iter().any(|p| {
-                p.config.issuer == server.binding.issuer
-                    && p.config.hosted_client == server.binding.hosted_client
-                    && p.config.audience.as_deref().unwrap_or(&p.config.resource)
-                        == server.binding.resource
+                server_bindings.iter().any(|sb| {
+                    p.config.issuer == sb.issuer
+                        && p.config.hosted_client == sb.hosted_client
+                        && p.config.audience.as_deref().unwrap_or(&p.config.resource) == sb.resource
+                })
             })
         {
             return Err(Error::Configuration);

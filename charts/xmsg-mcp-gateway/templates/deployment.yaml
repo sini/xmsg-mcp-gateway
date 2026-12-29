@@ -108,6 +108,10 @@ spec:
             - --leaf
             - --leaf-principal
             - {{ .Values.xmsg.principal | quote }}
+            {{- range .Values.xmsg.extraPrincipals }}
+            - --leaf-principal
+            - {{ . | quote }}
+            {{- end }}
             # Required by --leaf; loopback in the pod's own network namespace.
             - --listen
             - 127.0.0.1:7787

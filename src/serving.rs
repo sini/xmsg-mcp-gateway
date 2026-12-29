@@ -751,6 +751,13 @@ impl Serving {
                 {
                     return Err(ConfigurationError.into());
                 }
+                if verifier
+                    .local_services()
+                    .into_iter()
+                    .any(|service| !seen_services.contains(service))
+                {
+                    return Err(ConfigurationError.into());
+                }
             }
             store
                 .require_outbound_ready()

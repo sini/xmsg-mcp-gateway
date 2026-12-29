@@ -103,6 +103,8 @@ xmsg:
     digest: ""
   # Required: the leaf principal, which is also serving.messaging.xmsg.service.
   principal: ""
+  # Optional: additional leaf principals (planned multi-peer leaf), each emitted as --leaf-principal.
+  extraPrincipals: []
   tls:
     # Required: a kubernetes.io/tls Secret carrying the leaf's federation identity
     # (for example a cert-manager Certificate with a SPIFFE URI SAN).

@@ -57,6 +57,8 @@ pub enum ClientType {
 pub struct ClientConfig {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_file: Option<PathBuf>,
     pub redirect_uris: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -159,6 +161,7 @@ type LivenessBarrier = Arc<dyn Fn(i64, i64, Outcome) + Send + Sync>;
 
 pub(crate) struct RegisteredClient {
     pub(crate) id: String,
+    pub(crate) service: String,
     pub(crate) secret: Option<String>,
     pub(crate) redirect_uris: Vec<String>,
     pub(crate) scopes: Vec<String>,
@@ -190,6 +193,30 @@ pub struct Server {
 impl Server {
     pub(crate) fn client_by_id(&self, id: &str) -> Option<&RegisteredClient> {
         self.clients.iter().find(|client| client.id == id)
+    }
+
+    pub(crate) fn binding_for_client(&self, client_id: &str) -> Option<Binding> {
+        let client = self.client_by_id(client_id)?;
+        Some(Binding {
+            service: client.service.clone(),
+            issuer: self.binding.issuer.clone(),
+            resource: self.binding.resource.clone(),
+            subject: self.binding.subject.clone(),
+            hosted_client: client.id.clone(),
+        })
+    }
+
+    pub(crate) fn bindings(&self) -> Vec<Binding> {
+        self.clients
+            .iter()
+            .map(|client| Binding {
+                service: client.service.clone(),
+                issuer: self.binding.issuer.clone(),
+                resource: self.binding.resource.clone(),
+                subject: self.binding.subject.clone(),
+                hosted_client: client.id.clone(),
+            })
+            .collect()
     }
 
     pub fn from_config(
@@ -226,12 +253,29 @@ impl Server {
             return Err(Error::Configuration);
         }
         let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_services: std::collections::HashMap<String, bool> =
+            std::collections::HashMap::new();
         let mut clients = Vec::with_capacity(raw_clients.len());
         let mut has_primary = false;
         let mut primary_secret = None;
         for client_cfg in raw_clients {
             if !seen_ids.insert(client_cfg.id.clone()) {
                 return Err(Error::Configuration);
+            }
+            let explicit_service = client_cfg.service.is_some();
+            let service = client_cfg.service.as_deref().unwrap_or(&binding.service);
+            if service.is_empty() || service.chars().any(|c| c.is_whitespace() || c == '\0') {
+                return Err(Error::Configuration);
+            }
+            if client_cfg.id == binding.hosted_client && service != binding.service {
+                return Err(Error::Configuration);
+            }
+            if let Some(&prior_explicit) = seen_services.get(service) {
+                if prior_explicit || explicit_service {
+                    return Err(Error::Configuration);
+                }
+            } else {
+                seen_services.insert(service.to_owned(), explicit_service);
             }
             let secret = protocol::client(client_cfg)?;
             let effective_type = match (client_cfg.client_type, secret.is_some()) {
@@ -270,6 +314,7 @@ impl Server {
             }
             clients.push(RegisteredClient {
                 id: client_cfg.id.clone(),
+                service: service.to_owned(),
                 secret,
                 redirect_uris: client_cfg.redirect_uris.clone(),
                 scopes: client_scopes,

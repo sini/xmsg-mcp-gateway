@@ -111,6 +111,7 @@
       "properties": {
         "image": {"$ref": "#/definitions/image"},
         "principal": {"type": "string"},
+        "extraPrincipals": {"type": "array", "items": {"type": "string"}},
         "tls": {
           "type": "object",
           "additionalProperties": false,

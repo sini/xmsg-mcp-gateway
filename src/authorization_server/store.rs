@@ -121,6 +121,7 @@ pub(crate) struct Admission {
     pub authority: Authorization,
     pub expires: i64,
     pub family: String,
+    pub client_id: String,
 }
 fn scopes_cover(actual: &str, required: &[String]) -> bool {
     required
@@ -143,14 +144,17 @@ impl Server {
         grant: &str,
         client_id: &str,
     ) -> Result<Authorization, Error> {
-        db.query_row("SELECT id,revision FROM grants WHERE id=?1 AND service=?2 AND issuer=?3 AND resource=?4 AND subject=?5 AND hosted_client=?6 AND enabled=1",params![grant,self.binding.service,self.binding.issuer,self.binding.resource,self.binding.subject,client_id],|r|Ok(Authorization{grant_id:r.get(0)?,revision:r.get(1)?})).optional()?.ok_or(Error::Denied)
-    }
-    fn authority(&self, db: &Connection, grant: &str) -> Result<Authorization, Error> {
-        self.authority_for(db, grant, &self.binding.hosted_client)
+        let binding = self
+            .binding_for_client(client_id)
+            .ok_or(Error::InvalidGrant)?;
+        db.query_row("SELECT id,revision FROM grants WHERE id=?1 AND service=?2 AND issuer=?3 AND resource=?4 AND subject=?5 AND hosted_client=?6 AND enabled=1",params![grant,binding.service,binding.issuer,binding.resource,binding.subject,binding.hosted_client],|r|Ok(Authorization{grant_id:r.get(0)?,revision:r.get(1)?})).optional()?.ok_or(Error::Denied)
     }
     pub(crate) fn local_authority_for(&self, client_id: &str) -> Result<Authorization, Error> {
+        let binding = self
+            .binding_for_client(client_id)
+            .ok_or(Error::InvalidGrant)?;
         let store = self.store()?;
-        store.connection.query_row("SELECT id,revision FROM grants WHERE service=?1 AND issuer=?2 AND resource=?3 AND subject=?4 AND hosted_client=?5 AND enabled=1",params![self.binding.service,self.binding.issuer,self.binding.resource,self.binding.subject,client_id],|r|Ok(Authorization{grant_id:r.get(0)?,revision:r.get(1)?})).optional()?.ok_or(Error::Denied)
+        store.connection.query_row("SELECT id,revision FROM grants WHERE service=?1 AND issuer=?2 AND resource=?3 AND subject=?4 AND hosted_client=?5 AND enabled=1",params![binding.service,binding.issuer,binding.resource,binding.subject,binding.hosted_client],|r|Ok(Authorization{grant_id:r.get(0)?,revision:r.get(1)?})).optional()?.ok_or(Error::Denied)
     }
     #[cfg(test)]
     pub(crate) fn local_authority(&self) -> Result<Authorization, Error> {
@@ -267,6 +271,7 @@ impl Server {
                 authority,
                 expires,
                 family: id,
+                client_id: f.client,
             });
         }
         Err(Error::InvalidGrant)
@@ -275,7 +280,7 @@ impl Server {
         let store = self.store()?;
         let (_, now) = self.clock.observe(&store.connection, false)?;
         let f = self.live_family(&store.connection, id, now)?;
-        self.authority(&store.connection, &f.grant)?;
+        self.authority_for(&store.connection, &f.grant, &f.client)?;
         let bound = f.access.max(
             f.live
                 .saturating_add(self.config.access_ttl_secs)
@@ -291,7 +296,7 @@ impl Server {
         let store = self.store()?;
         let (_, now) = self.clock.observe(&store.connection, false)?;
         let f = self.live_family(&store.connection, id, now)?;
-        self.authority(&store.connection, &f.grant)?;
+        self.authority_for(&store.connection, &f.grant, &f.client)?;
         Ok(requested
             .min(f.absolute)
             .min(f.refreshed.saturating_add(self.config.refresh_idle_secs)))
@@ -300,7 +305,7 @@ impl Server {
         let store = self.store()?;
         let (_, now) = self.clock.observe(&store.connection, false)?;
         let f = self.live_family(&store.connection, id, now)?;
-        self.authority(&store.connection, &f.grant)?;
+        self.authority_for(&store.connection, &f.grant, &f.client)?;
         let bound = f
             .access
             .max(

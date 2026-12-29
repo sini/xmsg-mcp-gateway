@@ -6148,6 +6148,7 @@ async fn multi_client_tokens_are_isolated_with_distinct_scopes_and_refresh_polic
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     config.clients.push(ClientConfig {
         id: "gemini".into(),
+        service: None,
         secret_file: Some(gemini_secret_file),
         redirect_uris: vec!["https://gemini.example/oauth/callback".into()],
         scopes: vec!["identity:read".into()],
@@ -6353,6 +6354,7 @@ async fn multi_client_cross_client_code_refresh_revoke_and_redirect_isolation() 
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     config.clients.push(ClientConfig {
         id: "gemini".into(),
+        service: None,
         secret_file: Some(gemini_secret_file),
         redirect_uris: vec!["https://gemini.example/oauth/callback".into()],
         scopes: vec!["identity:read".into()],
@@ -6511,6 +6513,7 @@ async fn single_client_config_restart_and_rollback_compatibility() {
         serde_json::from_value(serde_json::to_value(&legacy_config).unwrap()).unwrap();
     rollout_config.clients.push(ClientConfig {
         id: "gemini".into(),
+        service: None,
         secret_file: Some(gemini_secret_file),
         redirect_uris: vec!["https://gemini.example/callback".into()],
         scopes: vec!["identity:read".into()],
@@ -6563,6 +6566,7 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     conf_no_secret.clients.push(ClientConfig {
         id: "no-cred-conf".into(),
+        service: None,
         secret_file: None,
         redirect_uris: vec!["https://cli.example/callback".into()],
         scopes: vec![],
@@ -6586,6 +6590,7 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     no_cred_non_rot.clients.push(ClientConfig {
         id: "no-cred-pub".into(),
+        service: None,
         secret_file: None,
         redirect_uris: vec!["https://cli.example/callback".into()],
         scopes: vec![],
@@ -6609,6 +6614,7 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     bad_config.clients.push(ClientConfig {
         id: "public-cli".into(),
+        service: None,
         secret_file: Some(pub_secret.clone()),
         redirect_uris: vec!["https://cli.example/callback".into()],
         scopes: vec![],
@@ -6632,6 +6638,7 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     conf_non_rot_config.clients.push(ClientConfig {
         id: "conf-dot".into(),
+        service: None,
         secret_file: Some(pub_secret),
         redirect_uris: vec!["https://dot.example/callback".into()],
         scopes: vec![],
@@ -6659,6 +6666,7 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     pub_rotate_config.clients.push(ClientConfig {
         id: "public-cli".into(),
+        service: None,
         secret_file: None,
         redirect_uris: vec!["https://cli.example/callback".into()],
         scopes: vec![],
