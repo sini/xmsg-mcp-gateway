@@ -752,7 +752,9 @@ impl Serving {
                 {
                     return Err(ConfigurationError.into());
                 }
-                if (has_peers || verifier.has_explicit_client_service())
+                if (has_peers
+                    || verifier.has_explicit_client_service()
+                    || verifier.local_client_count() > 1)
                     && verifier
                         .local_services()
                         .into_iter()
@@ -1415,6 +1417,10 @@ fn pending_response(pending: &PendingReply) -> Response {
     )
 }
 
+fn mailbox_read_enabled(app: &App, identity: &VerifiedIdentity) -> bool {
+    app.verifier.requires_scope_for(identity, "identity:read")
+}
+
 fn list_enabled(
     app: &App,
     identity: &VerifiedIdentity,
@@ -1511,7 +1517,7 @@ fn tools(app: &App, identity: &VerifiedIdentity, policy: &Policy, grant: &Author
                 json!(["message_id","index"]),
             ),
         ] {
-            if !custody_selected {
+            if !custody_selected || !mailbox_read_enabled(app, identity) {
                 continue;
             }
             if name == "xmsg_read_attachment" && !files_enabled {
@@ -1550,7 +1556,7 @@ fn tools(app: &App, identity: &VerifiedIdentity, policy: &Policy, grant: &Author
                 "securitySchemes":[{"type":"oauth2","scopes":scopes}]}));
         }
     }
-    if app.resolve_peer_events(identity, grant).is_some() {
+    if app.resolve_peer_events(identity, grant).is_some() && mailbox_read_enabled(app, identity) {
         for (name,argument,description,read_only) in [
             ("xmsg_ack","message_id","Record durable acceptance of responsibility for an owned message. This is not completion; use a durable drainer or deduplication with idempotent effects.",false),
             ("xmsg_message_status","request_id","Read owned send/reply outcomes without retrying or submitting.",true),
@@ -2146,6 +2152,10 @@ async fn mcp_request(
                 .await;
             }
             if matches!(call.name.as_str(), "xmsg_ack" | "xmsg_message_status") {
+                if !mailbox_read_enabled(&app, &identity) {
+                    diagnostic::emit(operation, "denied", "policy");
+                    return StatusCode::FORBIDDEN.into_response();
+                }
                 if app.events.is_empty() {
                     diagnostic::emit(operation, "pre_effect_unavailable", "tool_unavailable");
                     return rpc_error(&id, -32004, "Tool not yet available");
@@ -2280,6 +2290,10 @@ async fn mcp_request(
                 };
             }
             if call.name == "xmsg_read_attachment" {
+                if !mailbox_read_enabled(&app, &identity) {
+                    diagnostic::emit(operation, "denied", "policy");
+                    return StatusCode::FORBIDDEN.into_response();
+                }
                 let Some(messaging) = app.messaging.as_ref() else {
                     return rpc_error(&id, -32004, "Tool not yet available");
                 };
@@ -2342,6 +2356,10 @@ async fn mcp_request(
             if matches!(call.name.as_str(), "xmsg_inbox" | "xmsg_read_message")
                 && app.messaging.is_some()
             {
+                if !mailbox_read_enabled(&app, &identity) {
+                    diagnostic::emit(operation, "denied", "policy");
+                    return StatusCode::FORBIDDEN.into_response();
+                }
                 if !app.events.is_empty() && app.resolve_peer_events(&identity, &grant).is_none() {
                     return StatusCode::FORBIDDEN.into_response();
                 }

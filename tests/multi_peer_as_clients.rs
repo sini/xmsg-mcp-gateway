@@ -1559,6 +1559,111 @@ async fn startup_refuses_unmatched_client_service_and_duplicate_explicit_service
         Serving::from_owner_file(&dup_file).await.is_err(),
         "two clients on one service with explicit service must be refused"
     );
+
+    // 4. With messaging.peers present, a client whose implicit service matches nothing -> refused.
+    let implicit_store_file = dir.path().join("implicit-grants.db");
+    let mut implicit_store = Store::initialize(&implicit_store_file).unwrap();
+    implicit_store.migrate_profiles().unwrap();
+    let implicit_binding = Binding {
+        service: "xmsg-gateway".into(),
+        issuer: "https://gateway.example".into(),
+        resource: "https://gateway.example/mcp".into(),
+        subject: "owner".into(),
+        hosted_client: "dot".into(),
+    };
+    implicit_store.enroll("dot-as", &implicit_binding).unwrap();
+    implicit_store.set_enabled("dot-as", 1, true).unwrap();
+    implicit_store.migrate_custody().unwrap();
+    implicit_store.migrate_outbound().unwrap();
+    implicit_store
+        .migrate_events(&EventKey::load(&events_key_file).unwrap())
+        .unwrap();
+    implicit_store.migrate_retirement().unwrap();
+    implicit_store.migrate_outbound_owner().unwrap();
+    implicit_store.migrate_authorization_server().unwrap();
+    implicit_store.migrate_attachments().unwrap();
+    drop(implicit_store);
+
+    let other_reg = dir.path().join("other-reg.sock");
+    let other_agent = dir.path().join("other-agent.sock");
+    let _t5 = spawn_mock_register_socket_with_deliveries(
+        &other_reg,
+        "xmsg-other",
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    let _t6 = spawn_mock_agent_socket(&other_agent);
+    let mut implicit_unmatched: Value =
+        serde_json::from_slice(&std::fs::read(&valid_file).unwrap()).unwrap();
+    implicit_unmatched["grant_store"] = json!(implicit_store_file);
+    implicit_unmatched["authorization_server"]
+        .as_object_mut()
+        .unwrap()
+        .remove("clients");
+    implicit_unmatched["messaging"]["xmsg"]["service"] = json!("xmsg-other");
+    implicit_unmatched["messaging"]["xmsg"]["register_socket"] = json!(other_reg);
+    implicit_unmatched["messaging"]["xmsg"]["agent_socket"] = json!(other_agent);
+    let implicit_file = dir.path().join("implicit-unmatched.json");
+    private_file(&implicit_file, implicit_unmatched.to_string().as_bytes());
+    assert!(
+        Serving::from_owner_file(&implicit_file).await.is_err(),
+        "with peers present, client whose implicit service matches nothing must be refused"
+    );
+
+    // 5. Two implicit clients (both omitting `service`) refused with no peers, with peers, and with Events.
+    let mut two_implicit = cfg.clone();
+    two_implicit["authorization_server"]["clients"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("service");
+    let two_implicit_no_peers_file = dir.path().join("two-implicit-no-peers.json");
+    private_file(
+        &two_implicit_no_peers_file,
+        two_implicit.to_string().as_bytes(),
+    );
+    assert!(
+        Serving::from_owner_file(&two_implicit_no_peers_file)
+            .await
+            .is_err(),
+        "two implicit clients without peers must be refused"
+    );
+
+    let mut two_implicit_with_peers = two_implicit.clone();
+    two_implicit_with_peers["messaging"]["peers"] = json!([{
+        "service": "xmsg-gemini",
+        "expected_node": "bus",
+        "daemon_uid": uid,
+        "register_socket": gem_reg,
+        "agent_socket": gem_agent
+    }]);
+    let two_implicit_peers_file = dir.path().join("two-implicit-peers.json");
+    private_file(
+        &two_implicit_peers_file,
+        two_implicit_with_peers.to_string().as_bytes(),
+    );
+    assert!(
+        Serving::from_owner_file(&two_implicit_peers_file)
+            .await
+            .is_err(),
+        "two implicit clients with peers must be refused"
+    );
+
+    let mut two_implicit_with_events = two_implicit;
+    two_implicit_with_events["events"] = json!({
+        "key_file": events_key_file,
+        "grants": ["dot-as", "gemini-as"],
+        "dispatch_timeout_ms": 16000
+    });
+    let two_implicit_events_file = dir.path().join("two-implicit-events.json");
+    private_file(
+        &two_implicit_events_file,
+        two_implicit_with_events.to_string().as_bytes(),
+    );
+    assert!(
+        Serving::from_owner_file(&two_implicit_events_file)
+            .await
+            .is_err(),
+        "two implicit clients with Events must be refused"
+    );
 }
 
 #[tokio::test]
@@ -1593,11 +1698,16 @@ async fn per_client_scopes_limit_tools_independently_of_server_scopes() {
         Arc::new(Mutex::new(Vec::new())),
     );
     let _t2 = spawn_mock_agent_socket(&dot_agent);
-    let _t3 = spawn_mock_register_socket_with_deliveries(
-        &gem_reg,
-        "xmsg-gemini",
-        Arc::new(Mutex::new(Vec::new())),
-    );
+    let gem_deliveries = Arc::new(Mutex::new(vec![json!({
+        "action": "deliver",
+        "messageId": "msg-gem-1",
+        "fromName": "bob",
+        "text": "hello gemini",
+        "envelope": "hello gemini",
+        "origin": {"id": null, "service": "bob", "node": "bus"},
+        "inReplyTo": null
+    })]));
+    let _t3 = spawn_mock_register_socket_with_deliveries(&gem_reg, "xmsg-gemini", gem_deliveries);
     let _t4 = spawn_mock_agent_socket(&gem_agent);
 
     let cfg = json!({
@@ -1622,7 +1732,8 @@ async fn per_client_scopes_limit_tools_independently_of_server_scopes() {
             "client": {
                 "id": "dot",
                 "secret_file": dot_secret_file,
-                "redirect_uris": ["https://dot.example/cb"]
+                "redirect_uris": ["https://dot.example/cb"],
+                "scopes": ["xmsg:send"]
             },
             "clients": [{
                 "id": "gemini",
@@ -1658,6 +1769,11 @@ async fn per_client_scopes_limit_tools_independently_of_server_scopes() {
                 "canary_person": "canary",
                 "token_file": liveness_token_file
             }
+        },
+        "events": {
+            "key_file": events_key_file,
+            "grants": ["dot-as", "gemini-as"],
+            "dispatch_timeout_ms": 16000
         },
         "messaging": {
             "xmsg": {
@@ -1731,32 +1847,110 @@ async fn per_client_scopes_limit_tools_independently_of_server_scopes() {
         }
     };
 
-    let dot_tools = list_tools(&dot_at).await;
-    let gem_tools = list_tools(&gem_at).await;
-    assert!(dot_tools.iter().any(|t| t == "xmsg_send"));
-    assert!(dot_tools.iter().any(|t| t == "xmsg_list"));
-    assert!(
-        !gem_tools.iter().any(|t| t == "xmsg_send"),
-        "gemini without xmsg:send must not advertise xmsg_send: {gem_tools:?}"
+    let mut dot_tools = list_tools(&dot_at).await;
+    dot_tools.sort();
+    let mut gem_tools = list_tools(&gem_at).await;
+    gem_tools.sort();
+    assert_eq!(
+        dot_tools,
+        vec!["xmsg_identity", "xmsg_list", "xmsg_send"],
+        "send-only client tool list mismatch: {dot_tools:?}"
     );
-    assert!(
-        !gem_tools.iter().any(|t| t == "xmsg_list"),
-        "gemini without xmsg:send must not advertise xmsg_list: {gem_tools:?}"
+    assert_eq!(
+        gem_tools,
+        vec![
+            "xmsg_ack",
+            "xmsg_identity",
+            "xmsg_inbox",
+            "xmsg_message_status",
+            "xmsg_read_attachment",
+            "xmsg_read_message",
+        ],
+        "identity:read client tool list mismatch: {gem_tools:?}"
     );
 
+    // Send-only client: identity, list, send allowed; every mailbox tool refused with 403 FORBIDDEN.
+    let (st_dot_id, _) = mcp_call(&router, &dot_at, "xmsg_identity", json!({})).await;
+    assert_eq!(st_dot_id, StatusCode::OK);
     let (st_dot_list, _) = mcp_call(&router, &dot_at, "xmsg_list", json!({})).await;
     assert_eq!(st_dot_list, StatusCode::OK);
-    let (st_gem_send, gem_send_body) = mcp_call(
+    let (st_dot_send, _) = mcp_call(
         &router,
-        &gem_at,
+        &dot_at,
         "xmsg_send",
-        json!({"to": "alice@bus", "text": "hi", "request_id": "req-gem-denied"}),
+        json!({"to": "alice@bus", "text": "hi", "request_id": "req-dot-send-1"}),
     )
     .await;
-    assert!(
-        st_gem_send == StatusCode::FORBIDDEN || gem_send_body["error"]["code"] == -32004,
-        "gemini without xmsg:send must be refused: {st_gem_send} {gem_send_body}"
-    );
+    assert_eq!(st_dot_send, StatusCode::OK);
+    for (tool, args) in [
+        ("xmsg_inbox", json!({})),
+        ("xmsg_read_message", json!({"message_id": "msg-dot-1"})),
+        (
+            "xmsg_read_attachment",
+            json!({"message_id": "msg-dot-1", "index": 0}),
+        ),
+        ("xmsg_ack", json!({"message_id": "msg-dot-1"})),
+        (
+            "xmsg_message_status",
+            json!({"request_id": "req-dot-send-1"}),
+        ),
+    ] {
+        let (st, body) = mcp_call(&router, &dot_at, tool, args).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "send-only client must be refused on {tool}: {st} {body}"
+        );
+    }
+
+    // identity:read client: identity and all mailbox tools allowed; send/reply/list refused with 403 FORBIDDEN.
+    let (st_gem_id, _) = mcp_call(&router, &gem_at, "xmsg_identity", json!({})).await;
+    assert_eq!(st_gem_id, StatusCode::OK);
+    for _ in 0..30 {
+        let (st, inbox) = mcp_call(&router, &gem_at, "xmsg_inbox", json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        if inbox.to_string().contains("msg-gem-1") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    for (tool, args) in [
+        ("xmsg_read_message", json!({"message_id": "msg-gem-1"})),
+        (
+            "xmsg_read_attachment",
+            json!({"message_id": "msg-gem-1", "index": 0}),
+        ),
+        ("xmsg_ack", json!({"message_id": "msg-gem-1"})),
+        (
+            "xmsg_message_status",
+            json!({"request_id": "req-gem-missing"}),
+        ),
+    ] {
+        let (st, body) = mcp_call(&router, &gem_at, tool, args).await;
+        assert_eq!(
+            st,
+            StatusCode::OK,
+            "identity:read client must be allowed on {tool}: {st} {body}"
+        );
+    }
+    for (tool, args) in [
+        ("xmsg_list", json!({})),
+        (
+            "xmsg_send",
+            json!({"to": "alice@bus", "text": "hi", "request_id": "req-gem-denied"}),
+        ),
+        (
+            "xmsg_reply",
+            json!({"message_id": "msg-gem-1", "text": "hi", "request_id": "req-gem-reply-denied"}),
+        ),
+    ] {
+        let (st, body) = mcp_call(&router, &gem_at, tool, args).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "identity:read client must be refused on {tool}: {st} {body}"
+        );
+    }
 }
 
 #[tokio::test]

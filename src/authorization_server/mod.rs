@@ -261,8 +261,7 @@ impl Server {
             return Err(Error::Configuration);
         }
         let mut seen_ids = std::collections::HashSet::new();
-        let mut seen_services: std::collections::HashMap<String, bool> =
-            std::collections::HashMap::new();
+        let mut seen_services = std::collections::HashSet::new();
         let mut clients = Vec::with_capacity(raw_clients.len());
         let mut has_primary = false;
         let mut primary_secret = None;
@@ -270,7 +269,6 @@ impl Server {
             if !seen_ids.insert(client_cfg.id.clone()) {
                 return Err(Error::Configuration);
             }
-            let explicit_service = client_cfg.service.is_some();
             let service = client_cfg.service.as_deref().unwrap_or(&binding.service);
             if service.is_empty() || service.chars().any(|c| c.is_whitespace() || c == '\0') {
                 return Err(Error::Configuration);
@@ -278,12 +276,8 @@ impl Server {
             if client_cfg.id == binding.hosted_client && service != binding.service {
                 return Err(Error::Configuration);
             }
-            if let Some(&prior_explicit) = seen_services.get(service) {
-                if prior_explicit || explicit_service {
-                    return Err(Error::Configuration);
-                }
-            } else {
-                seen_services.insert(service.to_owned(), explicit_service);
+            if !seen_services.insert(service.to_owned()) {
+                return Err(Error::Configuration);
             }
             let secret = protocol::client(client_cfg)?;
             let effective_type = match (client_cfg.client_type, secret.is_some()) {

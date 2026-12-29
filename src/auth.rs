@@ -217,6 +217,12 @@ impl Verifier {
             .is_some_and(|local| local.server.has_explicit_client_service())
     }
 
+    pub(crate) fn local_client_count(&self) -> usize {
+        self.local
+            .as_ref()
+            .map_or(0, |local| local.server.clients.len())
+    }
+
     pub(crate) fn local_services(&self) -> Vec<&str> {
         self.local
             .iter()

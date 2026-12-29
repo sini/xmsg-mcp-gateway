@@ -6140,6 +6140,7 @@ async fn multi_client_tokens_are_isolated_with_distinct_scopes_and_refresh_polic
 
     let mut store = setup.server.store().unwrap();
     let mut gemini_binding = setup.server.binding.clone();
+    gemini_binding.service = "xmsg-gemini".into();
     gemini_binding.hosted_client = "gemini".into();
     store.enroll("gemini-grant", &gemini_binding).unwrap();
     store.set_enabled("gemini-grant", 1, true).unwrap();
@@ -6148,7 +6149,7 @@ async fn multi_client_tokens_are_isolated_with_distinct_scopes_and_refresh_polic
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     config.clients.push(ClientConfig {
         id: "gemini".into(),
-        service: None,
+        service: Some("xmsg-gemini".into()),
         secret_file: Some(gemini_secret_file),
         redirect_uris: vec!["https://gemini.example/oauth/callback".into()],
         scopes: vec!["identity:read".into()],
@@ -6346,6 +6347,7 @@ async fn multi_client_cross_client_code_refresh_revoke_and_redirect_isolation() 
 
     let mut store = setup.server.store().unwrap();
     let mut gemini_binding = setup.server.binding.clone();
+    gemini_binding.service = "xmsg-gemini".into();
     gemini_binding.hosted_client = "gemini".into();
     store.enroll("gemini-grant", &gemini_binding).unwrap();
     store.set_enabled("gemini-grant", 1, true).unwrap();
@@ -6354,7 +6356,7 @@ async fn multi_client_cross_client_code_refresh_revoke_and_redirect_isolation() 
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     config.clients.push(ClientConfig {
         id: "gemini".into(),
-        service: None,
+        service: Some("xmsg-gemini".into()),
         secret_file: Some(gemini_secret_file),
         redirect_uris: vec!["https://gemini.example/oauth/callback".into()],
         scopes: vec!["identity:read".into()],
@@ -6505,6 +6507,7 @@ async fn single_client_config_restart_and_rollback_compatibility() {
     std::fs::set_permissions(&gemini_secret_file, std::fs::Permissions::from_mode(0o600)).unwrap();
     let mut store = setup.server.store().unwrap();
     let mut gemini_binding = setup.server.binding.clone();
+    gemini_binding.service = "xmsg-gemini".into();
     gemini_binding.hosted_client = "gemini".into();
     store.enroll("gemini-grant", &gemini_binding).unwrap();
     store.set_enabled("gemini-grant", 1, true).unwrap();
@@ -6513,7 +6516,7 @@ async fn single_client_config_restart_and_rollback_compatibility() {
         serde_json::from_value(serde_json::to_value(&legacy_config).unwrap()).unwrap();
     rollout_config.clients.push(ClientConfig {
         id: "gemini".into(),
-        service: None,
+        service: Some("xmsg-gemini".into()),
         secret_file: Some(gemini_secret_file),
         redirect_uris: vec!["https://gemini.example/callback".into()],
         scopes: vec!["identity:read".into()],
@@ -6638,7 +6641,7 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     conf_non_rot_config.clients.push(ClientConfig {
         id: "conf-dot".into(),
-        service: None,
+        service: Some("xmsg-conf-dot".into()),
         secret_file: Some(pub_secret),
         redirect_uris: vec!["https://dot.example/callback".into()],
         scopes: vec![],
@@ -6658,6 +6661,7 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
     // 5. No credential + omitted client_type + default rotate works end-to-end as a public client.
     let mut store = setup.server.store().unwrap();
     let mut pub_binding = setup.server.binding.clone();
+    pub_binding.service = "xmsg-public-cli".into();
     pub_binding.hosted_client = "public-cli".into();
     store.enroll("pub-grant", &pub_binding).unwrap();
     store.set_enabled("pub-grant", 1, true).unwrap();
@@ -6666,7 +6670,7 @@ async fn public_client_non_rotating_refresh_policy_is_refused_at_config_load() {
         serde_json::from_value(serde_json::to_value(&setup.server.config).unwrap()).unwrap();
     pub_rotate_config.clients.push(ClientConfig {
         id: "public-cli".into(),
-        service: None,
+        service: Some("xmsg-public-cli".into()),
         secret_file: None,
         redirect_uris: vec!["https://cli.example/callback".into()],
         scopes: vec![],
