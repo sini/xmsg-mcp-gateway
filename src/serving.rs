@@ -1697,7 +1697,7 @@ async fn broker_call(
                 Outcome::Pending=>("pending",None),
                 Outcome::Unknown=>("unknown",None),
                 Outcome::ExpiredUnknown => return Ok(json!({"state":"unknown","request_id":request_id,"reconciliation_required":true})),
-                Outcome::Refused(reason) => return Ok(json!({"state":"refused","reason":reason.as_str(),"request_id":request_id,"reconciliation_required":false,"detail":"nothing was sent; use a new request_id after correcting the target or payload"})),
+                Outcome::Refused(reason) => return Ok(json!({"state": "refused", "reason": reason.as_str(), "request_id": request_id, "reconciliation_required": false, "detail": "nothing was sent; use a new request_id after correcting the target or payload"})),
                 Outcome::Expired => return Ok(recovery::expired_result(&request_id)),
             };
             if receipt.is_some() {
