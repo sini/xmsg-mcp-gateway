@@ -549,7 +549,7 @@ async fn crash_between_submission_and_commit_stays_unknown() {
     let c = rusqlite::Connection::open(&setup.store_file).unwrap();
     assert_eq!(
         c.execute(
-            "UPDATE outbound_reservations SET state='pending',receipt=NULL,refusal_reason=NULL,submission_revision=NULL WHERE request_id='crash'",
+            "UPDATE outbound_reservations SET state='pending',receipt=NULL,refusal_reason=NULL,retry_until=created_at+86400,submission_revision=NULL WHERE request_id='crash'",
             [],
         )
         .unwrap(),
@@ -635,4 +635,195 @@ async fn every_code_through_the_tool() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn refused_row_closes_retry_window_and_stays_refused_until_retirement() {
+    let (setup, bus, _dir) = setup_mock_bus(5000).await;
+    let serving = Serving::from_owner_file(&setup.config_file).await.unwrap();
+    let (_, v) = ready_request(&serving, "good-token", send_req("r-win", TARGET_THIRD)).await;
+    assert_eq!(v["result"]["structuredContent"]["state"], "refused", "{v}");
+    assert_eq!(bus.send_calls.load(Ordering::SeqCst), 1);
+
+    {
+        let conn = rusqlite::Connection::open(&setup.store_file).unwrap();
+        let (created_at, retry_until, recovery_until, refusal_reason): (
+            i64,
+            i64,
+            Option<i64>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT created_at, retry_until, recovery_until, refusal_reason FROM outbound_reservations WHERE request_id='r-win'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            retry_until, created_at,
+            "refusal must close retry_until to created_at so an older version cannot resend"
+        );
+        assert!(
+            recovery_until.is_some_and(|r| r > created_at),
+            "refused row must keep full recovery_until window: {recovery_until:?}"
+        );
+        assert_eq!(refusal_reason.as_deref(), Some("target_unavailable"));
+    }
+
+    // Even after retry_until is strictly in the past, new version keeps answering `refused`
+    // and retention/retirement does not expire it before `recovery_until`.
+    {
+        let conn = rusqlite::Connection::open(&setup.store_file).unwrap();
+        conn.execute(
+            "UPDATE outbound_reservations SET created_at = created_at - 10, retry_until = retry_until - 10 WHERE request_id='r-win'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let (_, repeat_v, _) =
+        fixture::request(&serving, "good-token", send_req("r-win", TARGET_THIRD)).await;
+    assert_eq!(
+        repeat_v["result"]["structuredContent"]["state"], "refused",
+        "{repeat_v}"
+    );
+    assert_eq!(bus.send_calls.load(Ordering::SeqCst), 1);
+
+    let (_, st_v, _) = fixture::request(
+        &serving,
+        "good-token",
+        rpc("xmsg_message_status", json!({"request_id": "r-win"})),
+    )
+    .await;
+    assert_eq!(
+        st_v["result"]["structuredContent"]["results"][0]["state"], "refused",
+        "{st_v}"
+    );
+    assert!(
+        st_v["result"]["structuredContent"]["results"][0]
+            .get("reconciliation_required")
+            .is_none(),
+        "{st_v}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn database_without_refusal_column_opened_twice_migrates_and_preserves_old_rows() {
+    let (setup, bus, _dir) = setup_mock_bus(5000).await;
+    {
+        let serving = Serving::from_owner_file(&setup.config_file).await.unwrap();
+        ready_request(&serving, "good-token", send_req("req-seed", TARGET_THIRD)).await;
+    }
+    bus.send_calls.store(0, Ordering::SeqCst);
+    {
+        let conn = rusqlite::Connection::open(&setup.store_file).unwrap();
+        let (owner, payload_hash, grant_revision): (String, String, i64) = conn
+            .query_row(
+                "SELECT owner, payload_hash, grant_revision FROM outbound_reservations WHERE request_id='req-seed'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        conn.execute(
+            "DELETE FROM outbound_reservations WHERE request_id='req-seed'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM outbound_request_fences WHERE request_id='req-seed'",
+            [],
+        )
+        .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        conn.execute(
+            "INSERT INTO outbound_request_fences(owner,request_id) VALUES(?1,'old-unknown')",
+            rusqlite::params![owner],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO outbound_reservations(owner,operation,request_id,payload_hash,sender,grant_id,grant_revision,idempotency_key,target,correlation,framed_text,created_at,retry_until,state,receipt,recovery_until) VALUES(?1,'send','old-unknown',?2,'gateway@leaf.fixture','grant',?3,'old-unknown',?4,NULL,'text',?5,?6,'unknown',NULL,?6)",
+            rusqlite::params![owner, payload_hash, grant_revision, TARGET_THIRD, now, now + 86400],
+        )
+        .unwrap();
+        conn.execute_batch("ALTER TABLE outbound_reservations DROP COLUMN refusal_reason;")
+            .unwrap();
+    }
+
+    let has_col = || {
+        rusqlite::Connection::open(&setup.store_file)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('outbound_reservations') WHERE name='refusal_reason'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert_eq!(has_col(), 0);
+
+    let s1 = Serving::from_owner_file(&setup.config_file).await.unwrap();
+    let s2 = Serving::from_owner_file(&setup.config_file).await.unwrap();
+    let (_, st_before) = ready_request(
+        &s1,
+        "good-token",
+        rpc("xmsg_message_status", json!({"request_id": "old-unknown"})),
+    )
+    .await;
+    assert_eq!(
+        st_before["result"]["structuredContent"]["results"][0]["state"], "unknown",
+        "{st_before}"
+    );
+    assert_eq!(has_col(), 0);
+
+    let (a, b) = tokio::join!(
+        ready_request(&s1, "good-token", send_req("m1", TARGET_THIRD)),
+        ready_request(&s2, "good-token", send_req("m2", TARGET_THIRD)),
+    );
+    assert!(
+        matches!(
+            a.1["result"]["structuredContent"]["state"].as_str(),
+            Some("refused" | "pending")
+        ),
+        "{}",
+        a.1
+    );
+    assert!(
+        matches!(
+            b.1["result"]["structuredContent"]["state"].as_str(),
+            Some("refused" | "pending")
+        ),
+        "{}",
+        b.1
+    );
+    // Ensure both m1 and m2 have settled to `refused` once the shared service lease is free.
+    assert_eq!(
+        ready_request(&s1, "good-token", send_req("m1", TARGET_THIRD))
+            .await
+            .1["result"]["structuredContent"]["state"],
+        "refused"
+    );
+    assert_eq!(
+        ready_request(&s2, "good-token", send_req("m2", TARGET_THIRD))
+            .await
+            .1["result"]["structuredContent"]["state"],
+        "refused"
+    );
+    assert_eq!(has_col(), 1);
+
+    for (s, id) in [(&s1, "m1"), (&s2, "m1"), (&s1, "m2"), (&s2, "m2")] {
+        let before = bus.send_calls.load(Ordering::SeqCst);
+        let (_, v) = ready_request(s, "good-token", send_req(id, TARGET_THIRD)).await;
+        assert_eq!(v["result"]["structuredContent"]["state"], "refused", "{v}");
+        assert_eq!(bus.send_calls.load(Ordering::SeqCst), before);
+    }
+
+    let (old_st, old_rep) =
+        ready_request(&s2, "good-token", send_req("old-unknown", TARGET_THIRD)).await;
+    assert_eq!(
+        old_rep["result"]["structuredContent"]["state"], "unknown",
+        "status={old_st} body={old_rep}"
+    );
 }

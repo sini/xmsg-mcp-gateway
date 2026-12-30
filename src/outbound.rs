@@ -2247,7 +2247,7 @@ async fn submit(
                                 "ALTER TABLE outbound_reservations ADD COLUMN refusal_reason TEXT;",
                             )?;
                         }
-                        tx.execute("UPDATE outbound_reservations SET state='unknown', refusal_reason=?2, submission_revision=?3, revision_changed=?4 WHERE idempotency_key=?1 AND receipt IS NULL", params![reservation.key, reason, authority.revision, revision!=authority.revision])?;
+                        tx.execute("UPDATE outbound_reservations SET state='unknown', refusal_reason=?2, retry_until=created_at, submission_revision=?3, revision_changed=?4 WHERE idempotency_key=?1 AND receipt IS NULL", params![reservation.key, reason, authority.revision, revision!=authority.revision])?;
                         Outcome::Refused
                     } else {
                         tx.execute("UPDATE outbound_reservations SET state='unknown', submission_revision=?2, revision_changed=?3 WHERE idempotency_key=?1 AND receipt IS NULL",params![reservation.key,authority.revision,revision!=authority.revision])?;
