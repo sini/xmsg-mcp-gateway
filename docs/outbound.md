@@ -175,6 +175,8 @@ requires reconciliation; it never authorizes a blind new send. These states do
 not promise exactly-once execution or recipient processing. Send and reply
 receipts preserve xmsg's fields and outcome vocabulary, including stored replies.
 
+When the **first** submission of a reservation receives a definite wire refusal from the allow-listed set (`not_found`, `no_listener`, `denied`, `gone`, `not_live`, `live_elsewhere`, `ambiguous`, `payload_too_large`), nothing was sent and the reservation ends in `state: "refused"` with `reconciliation_required: false` and one of two public reasons: `payload_too_large` for size refusals, or `target_unavailable` for all target and policy refusals (the exact wire code is logged to operator diagnostics only, without the target or message text). Repeating that `request_id` returns the stored `refused` result without resubmitting and instructs the caller to use a new `request_id` after correcting the target or payload; `xmsg_message_status` reports `state: "refused"` with the same `reason` and no `reconciliation_required`. Any other error — timeouts, I/O or protocol failures, `bad_request`, rate limits, unrecognized codes, or any refusal after an earlier ambiguous attempt or gateway restart (`may_have_submitted`) — remains `unknown`.
+
 Retry deadlines round the reservation time plus the configured lifetime up to a
 whole second, so a fractional creation time cannot shorten that lifetime. Stored
 creation times remain floored for clock-rollback detection. Existing reservations

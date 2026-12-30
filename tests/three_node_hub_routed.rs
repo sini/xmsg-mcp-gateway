@@ -486,6 +486,7 @@ async fn three_node_r18_leaf_full_proof() {
         .as_str()
         .unwrap()
         .to_string();
+    // Outbound attachment is proven by its receipt and metadata (only the returned one by content).
     let delivered_att = poll_session_delivery(&third_inbox, "three-node-with-att").await;
     assert!(
         delivered_att["message"]["content"]
@@ -582,27 +583,68 @@ async fn three_node_r18_leaf_full_proof() {
     assert_eq!(st_unl, StatusCode::FORBIDDEN);
 
     // 4c. Node the hub has no route to (admitted in policy: `*@noroute.fixture`).
-    let (st_nr, body_nr, _) = fixture::request(
-        &serving,
-        "good-token",
-        rpc(
-            "xmsg_send",
-            json!({
-                "to": format!("{THIRD_SESSION_ID}@noroute.fixture"),
-                "text": "x",
-                "request_id": "req-ref-noroute"
-            }),
-        ),
-    )
-    .await;
+    let nr_req = rpc(
+        "xmsg_send",
+        json!({
+            "to": format!("{THIRD_SESSION_ID}@noroute.fixture"),
+            "text": "x",
+            "request_id": "req-ref-noroute"
+        }),
+    );
+    let (st_nr, body_nr, _) = fixture::request(&serving, "good-token", nr_req.clone()).await;
     println!("PROVE_4_HUB_NO_ROUTE: status={st_nr} body={body_nr}");
     assert_eq!(st_nr, StatusCode::OK, "{body_nr}");
     assert_eq!(
-        body_nr["result"]["structuredContent"]["state"], "unknown",
-        "no-route node must report unknown, got: {body_nr}"
+        body_nr["result"]["structuredContent"]["state"], "refused",
+        "no-route node must be refused, got: {body_nr}"
+    );
+    assert_eq!(
+        body_nr["result"]["structuredContent"]["reason"],
+        "target_unavailable"
+    );
+    assert_eq!(
+        body_nr["result"]["structuredContent"]["reconciliation_required"],
+        false
+    );
+    let nr_detail = body_nr["result"]["structuredContent"]["detail"]
+        .as_str()
+        .unwrap();
+    assert!(
+        nr_detail.contains("nothing was sent") && nr_detail.contains("new request_id"),
+        "expected guidance in detail, got: {nr_detail}"
+    );
+    let (st_nr_rep, body_nr_rep, _) = fixture::request(&serving, "good-token", nr_req).await;
+    assert_eq!(st_nr_rep, StatusCode::OK);
+    assert_eq!(
+        body_nr_rep["result"]["structuredContent"],
+        body_nr["result"]["structuredContent"]
+    );
+    let (st_nr_stat, nr_stat, _) = fixture::request(
+        &serving,
+        "good-token",
+        rpc(
+            "xmsg_message_status",
+            json!({"request_id": "req-ref-noroute"}),
+        ),
+    )
+    .await;
+    assert_eq!(st_nr_stat, StatusCode::OK, "{nr_stat}");
+    assert_eq!(
+        nr_stat["result"]["structuredContent"]["results"][0]["state"],
+        "refused"
+    );
+    assert_eq!(
+        nr_stat["result"]["structuredContent"]["results"][0]["reason"],
+        "target_unavailable"
+    );
+    assert!(
+        nr_stat["result"]["structuredContent"]["results"][0]
+            .get("reconciliation_required")
+            .is_none(),
+        "{nr_stat}"
     );
 
-    // 5. Hub restarted between send and delivery (delivered once) + third node down.
+    // 5. Send attempted while hub is stopped (`unknown`), then hub restarted and retried (delivered once) + third node down (`unknown`).
     hub.stop();
     let restart_req = rpc(
         "xmsg_send",
@@ -881,17 +923,30 @@ async fn three_node_eac9136_leaf_compat_proof() {
     )
     .await;
     assert_eq!(st_unl, StatusCode::FORBIDDEN);
-    let (st_nr, body_nr, _) = fixture::request(
-        &serving,
-        "good-token",
-        rpc("xmsg_send", json!({"to": format!("{THIRD_SESSION_ID}@noroute.fixture"), "text": "x", "request_id": "req-eac-nr"})),
-    )
-    .await;
+    let eac_nr_req = rpc(
+        "xmsg_send",
+        json!({"to": format!("{THIRD_SESSION_ID}@noroute.fixture"), "text": "x", "request_id": "req-eac-nr"}),
+    );
+    let (st_nr, body_nr, _) = fixture::request(&serving, "good-token", eac_nr_req.clone()).await;
     println!("PROVE_4_EAC9136_NO_ROUTE: status={st_nr} body={body_nr}");
     assert_eq!(st_nr, StatusCode::OK, "{body_nr}");
     assert_eq!(
-        body_nr["result"]["structuredContent"]["state"], "unknown",
-        "eac9136 no-route node must report unknown, got: {body_nr}"
+        body_nr["result"]["structuredContent"]["state"], "refused",
+        "eac9136 no-route node must be refused, got: {body_nr}"
+    );
+    assert_eq!(
+        body_nr["result"]["structuredContent"]["reason"],
+        "target_unavailable"
+    );
+    assert_eq!(
+        body_nr["result"]["structuredContent"]["reconciliation_required"],
+        false
+    );
+    let (st_nr_rep, body_nr_rep, _) = fixture::request(&serving, "good-token", eac_nr_req).await;
+    assert_eq!(st_nr_rep, StatusCode::OK);
+    assert_eq!(
+        body_nr_rep["result"]["structuredContent"],
+        body_nr["result"]["structuredContent"]
     );
     drop(serving);
     {

@@ -111,6 +111,19 @@ pub(crate) fn dispatch(
                     matches.push(value);
                     continue;
                 }
+                if let Some(raw) = &receipt {
+                    if let Ok(crate::outbound::Receipt::Refused(reason)) =
+                        serde_json::from_str::<crate::outbound::Receipt>(raw)
+                    {
+                        matches.push(json!({
+                            "operation": operation,
+                            "state": "refused",
+                            "reason": reason.as_str(),
+                            "detail": "nothing was sent; use a new request_id after correcting the target or payload"
+                        }));
+                        continue;
+                    }
+                }
                 let effective = if receipt.is_some() {
                     "confirmed"
                 } else if retry_until <= now {

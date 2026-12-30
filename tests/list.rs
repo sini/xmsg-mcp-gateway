@@ -1493,7 +1493,11 @@ async fn node_scoped_targets_send_to_sessions_and_subagents_and_enforce_reply_or
         }})),
     ).await;
     assert_eq!(
-        result["result"]["structuredContent"]["state"], "unknown",
+        result["result"]["structuredContent"]["state"], "refused",
+        "{result}"
+    );
+    assert_eq!(
+        result["result"]["structuredContent"]["reason"], "target_unavailable",
         "{result}"
     );
     {
