@@ -456,86 +456,94 @@ async fn three_node_r18_leaf_full_proof() {
     )
     .await;
     println!("PROVE_3_ATTACHMENT_SEND: status={st_att_send} body={att_send_val}");
-    if st_att_send == StatusCode::OK && att_send_val.get("error").is_none() {
-        let confirmed_att = call_confirmed(
-            &serving,
-            "good-token",
-            rpc(
-                "xmsg_send",
-                json!({
-                    "to": third_target,
-                    "text": "three-node-with-att",
-                    "request_id": "req-3n-att",
-                    "attachments": [{
-                        "name": "note.txt",
-                        "media_type": "text/plain",
-                        "text": "three-node-att-payload"
-                    }]
-                }),
-            ),
-        )
-        .await;
-        println!("PROVE_3_ATTACHMENT_CONFIRMED: {confirmed_att}");
-        assert_eq!(
-            confirmed_att["result"]["structuredContent"]["receipt"]["receipt"]["outcome"],
-            "delivered"
-        );
-        let sent_att_id = confirmed_att["result"]["structuredContent"]["receipt"]["receipt"]
-            ["message_id"]
+    assert_eq!(st_att_send, StatusCode::OK, "{att_send_val}");
+    assert!(att_send_val.get("error").is_none(), "{att_send_val}");
+    let confirmed_att = call_confirmed(
+        &serving,
+        "good-token",
+        rpc(
+            "xmsg_send",
+            json!({
+                "to": third_target,
+                "text": "three-node-with-att",
+                "request_id": "req-3n-att",
+                "attachments": [{
+                    "name": "note.txt",
+                    "media_type": "text/plain",
+                    "text": "three-node-att-payload"
+                }]
+            }),
+        ),
+    )
+    .await;
+    println!("PROVE_3_ATTACHMENT_CONFIRMED: {confirmed_att}");
+    assert_eq!(
+        confirmed_att["result"]["structuredContent"]["receipt"]["receipt"]["outcome"],
+        "delivered"
+    );
+    let sent_att_id = confirmed_att["result"]["structuredContent"]["receipt"]["receipt"]
+        ["message_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let delivered_att = poll_session_delivery(&third_inbox, "three-node-with-att").await;
+    assert!(
+        delivered_att["message"]["content"]
             .as_str()
             .unwrap()
-            .to_string();
-        let delivered_att = poll_session_delivery(&third_inbox, "three-node-with-att").await;
-        assert!(
-            delivered_att["message"]["content"]
-                .as_str()
-                .unwrap()
-                .contains("note.txt"),
-            "third session must see attachment metadata: {delivered_att}"
-        );
-        let attach_resp = send_agent_sock(
-            &third.config.agent_socket,
-            json!({
-                "action": "attach",
-                "name": "reply.txt",
-                "media_type": "text/plain",
-                "data": base64::engine::general_purpose::STANDARD.encode("three-node-reply-att-payload")
-            }),
-        )
-        .await;
-        assert_eq!(attach_resp["status"], "ok", "{attach_resp}");
-        let att_ref = attach_resp["attachment"].clone();
-        let att_reply_resp = send_agent_sock(
-            &third.config.agent_socket,
-            json!({
-                "action": "reply",
-                "message_id": sent_att_id,
-                "text": "three-node-reply-with-att",
-                "attachments": [att_ref]
-            }),
-        )
-        .await;
-        println!("PROVE_3_ATTACHMENT_REPLY: {att_reply_resp}");
-        assert_eq!(att_reply_resp["status"], "ok", "{att_reply_resp}");
-        let att_reply_id = att_reply_resp["reply"]["pushedMessageId"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let inbox_att = poll_inbox_item(&serving, "good-token", &att_reply_id).await;
-        println!("PROVE_3_ATTACHMENT_INBOX: {inbox_att}");
-        assert_eq!(inbox_att["mailbox"], "gateway@leaf.fixture");
-        let (st_read_att, read_att_val, _) = fixture::request(
-            &serving,
-            "good-token",
-            rpc(
-                "xmsg_read_attachment",
-                json!({"message_id": att_reply_id, "index": 0}),
-            ),
-        )
-        .await;
-        println!("PROVE_3_ATTACHMENT_READ: status={st_read_att} body={read_att_val}");
-        assert_eq!(st_read_att, StatusCode::OK, "{read_att_val}");
-    }
+            .contains("note.txt"),
+        "third session must see attachment metadata: {delivered_att}"
+    );
+    let attach_resp = send_agent_sock(
+        &third.config.agent_socket,
+        json!({
+            "action": "attach",
+            "name": "reply.txt",
+            "media_type": "text/plain",
+            "data": base64::engine::general_purpose::STANDARD.encode("three-node-reply-att-payload")
+        }),
+    )
+    .await;
+    assert_eq!(attach_resp["status"], "ok", "{attach_resp}");
+    let att_ref = attach_resp["attachment"].clone();
+    let att_reply_resp = send_agent_sock(
+        &third.config.agent_socket,
+        json!({
+            "action": "reply",
+            "message_id": sent_att_id,
+            "text": "three-node-reply-with-att",
+            "attachments": [att_ref]
+        }),
+    )
+    .await;
+    println!("PROVE_3_ATTACHMENT_REPLY: {att_reply_resp}");
+    assert_eq!(att_reply_resp["status"], "ok", "{att_reply_resp}");
+    let att_reply_id = att_reply_resp["reply"]["pushedMessageId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let inbox_att = poll_inbox_item(&serving, "good-token", &att_reply_id).await;
+    println!("PROVE_3_ATTACHMENT_INBOX: {inbox_att}");
+    assert_eq!(inbox_att["mailbox"], "gateway@leaf.fixture");
+    let (st_read_att, read_att_val, _) = fixture::request(
+        &serving,
+        "good-token",
+        rpc(
+            "xmsg_read_attachment",
+            json!({"message_id": att_reply_id, "index": 0}),
+        ),
+    )
+    .await;
+    println!("PROVE_3_ATTACHMENT_READ: status={st_read_att} body={read_att_val}");
+    assert_eq!(st_read_att, StatusCode::OK, "{read_att_val}");
+    assert_eq!(
+        read_att_val["result"]["structuredContent"]["state"], "found",
+        "{read_att_val}"
+    );
+    assert_eq!(
+        read_att_val["result"]["structuredContent"]["data"], "three-node-reply-att-payload",
+        "{read_att_val}"
+    );
 
     // 4. Refused cases:
     // 4a. Label or bare service on third node.
@@ -588,12 +596,10 @@ async fn three_node_r18_leaf_full_proof() {
     )
     .await;
     println!("PROVE_4_HUB_NO_ROUTE: status={st_nr} body={body_nr}");
-    assert!(
-        st_nr != StatusCode::OK
-            || body_nr.get("error").is_some()
-            || body_nr["result"]["structuredContent"]["receipt"]["receipt"]["outcome"]
-                != "delivered",
-        "no-route node must be refused, got: {body_nr}"
+    assert_eq!(st_nr, StatusCode::OK, "{body_nr}");
+    assert_eq!(
+        body_nr["result"]["structuredContent"]["state"], "unknown",
+        "no-route node must report unknown, got: {body_nr}"
     );
 
     // 5. Hub restarted between send and delivery (delivered once) + third node down.
@@ -609,18 +615,18 @@ async fn three_node_r18_leaf_full_proof() {
     let (st_pre_restart, pre_restart_val, _) =
         fixture::request(&serving, "good-token", restart_req.clone()).await;
     assert_eq!(st_pre_restart, StatusCode::OK, "{pre_restart_val}");
-    assert_ne!(
-        pre_restart_val["result"]["structuredContent"]["receipt"]["receipt"]["outcome"],
-        "delivered",
-        "stopped hub must not report delivered: {pre_restart_val}"
+    assert_eq!(
+        pre_restart_val["result"]["structuredContent"]["state"], "unknown",
+        "stopped hub must report unknown: {pre_restart_val}"
     );
     hub.restart(&r18_bin).await;
-    let send_after_hub_restart = call_confirmed(&serving, "good-token", restart_req).await;
+    let send_after_hub_restart = call_confirmed(&serving, "good-token", restart_req.clone()).await;
     assert_eq!(
         send_after_hub_restart["result"]["structuredContent"]["receipt"]["receipt"]["outcome"],
         "delivered"
     );
     poll_session_delivery(&third_inbox, "three-node-after-hub-restart").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
     let count_after_restart = third_inbox
         .lock()
         .unwrap()
@@ -628,6 +634,22 @@ async fn three_node_r18_leaf_full_proof() {
         .filter(|m| m.contains("three-node-after-hub-restart"))
         .count();
     assert_eq!(count_after_restart, 1, "must be delivered exactly once");
+    let repeated_after_confirm = call_confirmed(&serving, "good-token", restart_req).await;
+    assert_eq!(
+        repeated_after_confirm["result"]["structuredContent"]["receipt"]["receipt"]["outcome"],
+        "delivered"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let count_after_repeat = third_inbox
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|m| m.contains("three-node-after-hub-restart"))
+        .count();
+    assert_eq!(
+        count_after_repeat, 1,
+        "repeating confirmed request_id must still deliver exactly once"
+    );
 
     // Third node down: caller is NOT told `delivered`.
     third.stop();
@@ -645,9 +667,10 @@ async fn three_node_r18_leaf_full_proof() {
     )
     .await;
     println!("PROVE_5_THIRD_DOWN: status={st_down} body={body_down}");
-    assert_ne!(
-        body_down["result"]["structuredContent"]["receipt"]["receipt"]["outcome"], "delivered",
-        "third node down must never report delivered: {body_down}"
+    assert_eq!(st_down, StatusCode::OK, "{body_down}");
+    assert_eq!(
+        body_down["result"]["structuredContent"]["state"], "unknown",
+        "third node down must report unknown: {body_down}"
     );
 
     // 4d. Disabled grant refused.
@@ -864,12 +887,11 @@ async fn three_node_eac9136_leaf_compat_proof() {
         rpc("xmsg_send", json!({"to": format!("{THIRD_SESSION_ID}@noroute.fixture"), "text": "x", "request_id": "req-eac-nr"})),
     )
     .await;
-    assert!(
-        st_nr != StatusCode::OK
-            || body_nr.get("error").is_some()
-            || body_nr["result"]["structuredContent"]["receipt"]["receipt"]["outcome"]
-                != "delivered",
-        "eac9136 no-route node must be refused, got: {body_nr}"
+    println!("PROVE_4_EAC9136_NO_ROUTE: status={st_nr} body={body_nr}");
+    assert_eq!(st_nr, StatusCode::OK, "{body_nr}");
+    assert_eq!(
+        body_nr["result"]["structuredContent"]["state"], "unknown",
+        "eac9136 no-route node must report unknown, got: {body_nr}"
     );
     drop(serving);
     {
