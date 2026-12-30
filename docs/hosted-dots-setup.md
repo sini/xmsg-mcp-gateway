@@ -626,7 +626,8 @@ clients with a supported secure bearer entry, but the observed ChatGPT form does
 
 When the gateway's leaf sidecar only peers with a hub (`default_route = true`)
 and a dot sends to a node behind that hub, the sidecar's `list` view does not
-include the remote node (`not_found` / unknown node). If the grant's
+include the remote node (it either reports `status: "no_route"` with empty
+`recipients`, or refuses with `not_found`). If the grant's
 `send.targets` includes `*@<node>`, `xmsg_send` falls through
 (`hub_routed_unverified`) only for **exact instance or subagent IDs**:
 
@@ -636,8 +637,8 @@ include the remote node (`not_found` / unknown node). If the grant's
 Labels, bare names, subaddresses requiring parent lookup, and service names
 cannot be distinguished from labels without a `list` view and are refused with
 `not_verifiable_via_hub` (services on hub-routed nodes are not reachable from
-a dot until list forwarding exists). Non-`*` grants and non-`not_found` `list`
-errors continue to fail closed.
+a dot until list forwarding exists). Non-`*` grants, `no_route` responses with
+extra nodes or recipients, and other `list` errors or statuses continue to fail closed.
 3. Revoke the runtime key, and delete the tunnel if it won't be reused.
 
 ## 9. Report

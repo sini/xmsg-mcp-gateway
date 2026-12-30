@@ -98,9 +98,10 @@ admit that node's live `svc` services, `instance` sessions and `subagent`s.
 Optional filters (`node`, `kind`, `status`, `within` in `1..=604800` when
 `status` is `"inactive"`) only narrow that permitted set and never widen it:
 a `node` outside `send.targets` returns `{"recipients": [], "nodes": [], "total": 0, "truncated": false}`
-without querying the daemon; a policy-named `node` with no direct peer entry on a
-`leaf_bind_v1` (`392bb91c`) leaf returns `{"recipients": [], "nodes": [{"node": "<node>", "status": "no_route"}], "total": 0, "truncated": false}`
-(older leaves that refuse the unknown node with `not_found` return `nodes: []` instead of `-32004`).
+without querying the daemon; a policy-named `node` with no direct peer entry on the
+leaf returns either `{"recipients": [], "nodes": [{"node": "<node>", "status": "no_route"}], "total": 0, "truncated": false}`
+or (when the leaf refuses the unknown node with `not_found`) `{"recipients": [], "nodes": [], "total": 0, "truncated": false}` instead of `-32004`.
+The gateway handles both leaf responses.
 An empty policy returns `{"recipients": [], "nodes": [], "total": 0, "truncated": ...}` with no unpermitted
 node metadata or unpermitted target counts. Permitted recipients carry full upstream metadata (`address`,
 `kind`, `harness`, `label`, `status`, `node`, `user`, `registered_at`,
@@ -139,8 +140,8 @@ existing outcome handling without a second submission.
 `<parent>/<child>@<node>` and `<service>@<node>` through the leaf's live
 `xmsg list` view on healthy `<node>`, refusing ambiguous labels (`> 1` live
 matches). When `*@<node>` is admitted and the sidecar's `list` reports `<node>` specifically as
-having no direct route (`status: "no_route"` on `leaf_bind_v1` / `392bb91c` leaves, or
-`not_found` on older leaves — e.g., a peer reachable only through the leaf's `default_route` hub), only exact instance or subagent IDs
+having no direct route (either `status: "no_route"` with empty `recipients`, or
+`not_found` — e.g., a peer reachable only through the leaf's `default_route` hub; the gateway handles both), only exact instance or subagent IDs
 (`<instance-uuid>@<node>` and `<uuid>/<child_id>@<node>`) skip the `list`
 check (`hub_routed_unverified`) and let the send's own outcome decide. Labels,
 bare names, subaddress parent lookups, and service-shaped names cannot be

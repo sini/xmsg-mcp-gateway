@@ -579,3 +579,83 @@ async fn xmsg_list_preserves_no_route_node_status_for_admitted_node() {
     assert_eq!(listed.nodes[0].status, "no_route");
     h.server.abort();
 }
+
+#[tokio::test]
+async fn admitted_hub_routed_node_no_route_with_unmatched_recipient_stays_denied() {
+    let mut h = setup_harness(["*@sini.patch".into()].into(), |req| {
+        match req["action"].as_str() {
+            Some("list") => json!({
+                "status": "ok",
+                "nodes": [{"node": "sini.patch", "status": "no_route"}],
+                "recipients": [{
+                    "address": "22222222-2222-4222-8222-222222222222@sini.patch",
+                    "label": "other",
+                    "kind": "instance",
+                    "status": "live",
+                    "node": "sini.patch",
+                    "user": "alice"
+                }],
+                "total": 1,
+                "truncated": false
+            }),
+            other => panic!("send must not be called for {other:?}"),
+        }
+    })
+    .await;
+
+    let err = dispatch(
+        &mut h.store,
+        &h.endpoint,
+        &h.verifier,
+        &h.bearer,
+        "bus",
+        &send_req(
+            "req-no-route-nonempty-recipients",
+            "11111111-1111-4111-8111-111111111111@sini.patch",
+        ),
+        &h.limits,
+    )
+    .await
+    .expect_err("no_route with non-empty recipients must stay denied");
+    assert!(matches!(err, Error::Denied), "got {err:?}");
+    assert_eq!(h.send_calls.load(Ordering::SeqCst), 0);
+    h.server.abort();
+}
+
+#[tokio::test]
+async fn admitted_hub_routed_node_no_route_with_extra_node_row_stays_denied() {
+    let mut h = setup_harness(["*@sini.patch".into()].into(), |req| {
+        match req["action"].as_str() {
+            Some("list") => json!({
+                "status": "ok",
+                "nodes": [
+                    {"node": "sini.patch", "status": "no_route"},
+                    {"node": "other.node", "status": "ok"}
+                ],
+                "recipients": [],
+                "total": 0,
+                "truncated": false
+            }),
+            other => panic!("send must not be called for {other:?}"),
+        }
+    })
+    .await;
+
+    let err = dispatch(
+        &mut h.store,
+        &h.endpoint,
+        &h.verifier,
+        &h.bearer,
+        "bus",
+        &send_req(
+            "req-no-route-multi-node",
+            "11111111-1111-4111-8111-111111111111@sini.patch",
+        ),
+        &h.limits,
+    )
+    .await
+    .expect_err("no_route with extra node rows must stay denied");
+    assert!(matches!(err, Error::Denied), "got {err:?}");
+    assert_eq!(h.send_calls.load(Ordering::SeqCst), 0);
+    h.server.abort();
+}
