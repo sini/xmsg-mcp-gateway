@@ -128,7 +128,7 @@ async fn multi_service_leaf_isolates_send_reply_inbox_attachments_restart_and_re
         .launch_multi_service_leaf(&binary, &["gateway", "peer-b"])
         .await;
 
-    // Prove test daemon isolation: HOME and XDG_* live under the temp directory.
+    // Verify leaf sockets exist under the temp directory (HOME and XDG_* are isolated to the TempDir).
     assert!(leaf.temp_path().join("run/register.sock").exists());
     assert!(leaf.temp_path().join("run/agent.sock").exists());
 
@@ -307,18 +307,77 @@ async fn multi_service_leaf_isolates_send_reply_inbox_attachments_restart_and_re
     poll_inbox_item(&serving, "good-token", &msg_to_a.message_id).await;
     poll_inbox_item(&serving, &token_b, &msg_to_b.message_id).await;
 
-    // Cross-peer read must report not_found.
-    let (st_cross_a, cross_a, _) = fixture::request(
-        &serving,
-        "good-token",
-        rpc(
-            "xmsg_read_message",
-            json!({"message_id": msg_to_b.message_id}),
-        ),
-    )
-    .await;
-    assert_eq!(st_cross_a, StatusCode::OK);
-    assert_eq!(cross_a["result"]["structuredContent"]["state"], "not_found");
+    // Cross-peer inbox must omit the other principal's messages in both directions.
+    let (st_in_a, in_a, _) =
+        fixture::request(&serving, "good-token", rpc("xmsg_inbox", json!({}))).await;
+    assert_eq!(st_in_a, StatusCode::OK);
+    assert!(
+        !in_a["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["message_id"] == msg_to_b.message_id),
+        "gateway inbox must not include peer-b message: {in_a}"
+    );
+    let (st_in_b, in_b, _) =
+        fixture::request(&serving, &token_b, rpc("xmsg_inbox", json!({}))).await;
+    assert_eq!(st_in_b, StatusCode::OK);
+    assert!(
+        !in_b["result"]["structuredContent"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["message_id"] == msg_to_a.message_id),
+        "peer-b inbox must not include gateway message: {in_b}"
+    );
+
+    // Cross-peer read must report not_found in both directions.
+    for (tok, other_id, label) in [
+        ("good-token", &msg_to_b.message_id, "a-to-b"),
+        (token_b.as_str(), &msg_to_a.message_id, "b-to-a"),
+    ] {
+        let (st_cross, cross, _) = fixture::request(
+            &serving,
+            tok,
+            rpc("xmsg_read_message", json!({"message_id": other_id})),
+        )
+        .await;
+        assert_eq!(st_cross, StatusCode::OK, "{label}: {cross}");
+        assert_eq!(
+            cross["result"]["structuredContent"]["state"], "not_found",
+            "{label}: {cross}"
+        );
+
+        let (st_cross_att, cross_att, _) = fixture::request(
+            &serving,
+            tok,
+            rpc(
+                "xmsg_read_attachment",
+                json!({"message_id": other_id, "index": 0}),
+            ),
+        )
+        .await;
+        assert_eq!(st_cross_att, StatusCode::OK, "{label} att: {cross_att}");
+        assert_eq!(
+            cross_att["result"]["structuredContent"]["state"], "not_found",
+            "{label} att must not read other peer's attachment: {cross_att}"
+        );
+
+        let (st_cross_rep, cross_rep, _) = fixture::request(
+            &serving,
+            tok,
+            rpc(
+                "xmsg_reply",
+                json!({"message_id": other_id, "text": "cross-reply", "request_id": format!("cross-rep-{label}")}),
+            ),
+        )
+        .await;
+        assert_eq!(
+            st_cross_rep,
+            StatusCode::FORBIDDEN,
+            "{label} reply must be forbidden for other peer's message: {cross_rep}"
+        );
+    }
 
     let (st_att_a, read_att_a, _) = fixture::request(
         &serving,
@@ -449,6 +508,16 @@ async fn multi_service_leaf_isolates_send_reply_inbox_attachments_restart_and_re
             .as_deref(),
         Some("peer-b")
     );
+    let after_restart_a = receiver_client
+        .send("gateway@leaf.fixture", "inbound-after-restart-a", None)
+        .await
+        .unwrap();
+    let after_restart_b = receiver_client
+        .send("peer-b@leaf.fixture", "inbound-after-restart-b", None)
+        .await
+        .unwrap();
+    poll_inbox_item(&serving, "good-token", &after_restart_a.message_id).await;
+    poll_inbox_item(&serving, &token_b, &after_restart_b.message_id).await;
 
     // 5. Retiring peer-b while keeping its profile and messaging.peers entry leaves gateway working.
     drop(serving);

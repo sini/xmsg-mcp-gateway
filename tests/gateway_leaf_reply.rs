@@ -194,7 +194,7 @@ async fn mcp_leaf_send_reply_enters_owned_custody_with_attested_origin() {
     assert_eq!(item["mailbox"], "gateway@leaf.fixture");
     assert_eq!(item["preview"], "plain correlated answer");
 
-    // Register a live session (`sess-hub`, label `hub-work`) and subagent (`sess-hub/sub-hub`) on `hub.fixture`.
+    // Register a live session (`sess-hub`, label `workspace`) and subagent (`sess-hub/sub-hub`) on `hub.fixture`.
     let session_sock_path = hub.sessions_dir().join("sess-hub.sock");
     let session_listener = UnixListener::bind(&session_sock_path).unwrap();
     let session_inbox = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));

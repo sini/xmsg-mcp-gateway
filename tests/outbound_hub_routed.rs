@@ -405,3 +405,177 @@ async fn direct_peer_node_still_requires_node_scoped_send_admitted() {
     assert_eq!(h.send_calls.load(Ordering::SeqCst), 0);
     h.server.abort();
 }
+
+#[tokio::test]
+async fn admitted_hub_routed_node_no_route_list_routes_exact_id_and_rejects_label() {
+    let mut h = setup_harness(["*@sini.patch".into()].into(), |req| {
+        match req["action"].as_str() {
+            Some("list") => {
+                assert_eq!(req["node"], "sini.patch");
+                json!({
+                    "status": "ok",
+                    "nodes": [{"node": "sini.patch", "status": "no_route", "detail": "no peer entry or route for sini.patch"}],
+                    "recipients": [],
+                    "total": 0,
+                    "truncated": false
+                })
+            }
+            Some("send") => json!({
+                "status": "ok",
+                "message_id": "msg-no-route-exact",
+                "address": req["to"],
+                "outcome": "queued"
+            }),
+            other => panic!("unexpected action {other:?}"),
+        }
+    })
+    .await;
+
+    let out = dispatch(
+        &mut h.store,
+        &h.endpoint,
+        &h.verifier,
+        &h.bearer,
+        "bus",
+        &send_req(
+            "req-no-route-uuid",
+            "11111111-1111-4111-8111-111111111111@sini.patch",
+        ),
+        &h.limits,
+    )
+    .await
+    .expect("no_route for requested node must route exact canonical UUID via hub");
+    assert_eq!(
+        out,
+        Outcome::Confirmed(Receipt::Send(xmsg::client::SendResult {
+            message_id: "msg-no-route-exact".into(),
+            address: "11111111-1111-4111-8111-111111111111@sini.patch".into(),
+            outcome: "queued".into(),
+        }))
+    );
+    assert_eq!(h.send_calls.load(Ordering::SeqCst), 1);
+
+    let subagent_out = dispatch(
+        &mut h.store,
+        &h.endpoint,
+        &h.verifier,
+        &h.bearer,
+        "bus",
+        &send_req(
+            "req-no-route-subagent",
+            "11111111-1111-4111-8111-111111111111/0199cecf-b0b0-7000-8000-00000000b0b0@sini.patch",
+        ),
+        &h.limits,
+    )
+    .await
+    .expect("no_route for requested node must route exact canonical subagent via hub");
+    assert_eq!(
+        subagent_out,
+        Outcome::Confirmed(Receipt::Send(xmsg::client::SendResult {
+            message_id: "msg-no-route-exact".into(),
+            address: "11111111-1111-4111-8111-111111111111/0199cecf-b0b0-7000-8000-00000000b0b0@sini.patch".into(),
+            outcome: "queued".into(),
+        }))
+    );
+    assert_eq!(h.send_calls.load(Ordering::SeqCst), 2);
+
+    let label_err = dispatch(
+        &mut h.store,
+        &h.endpoint,
+        &h.verifier,
+        &h.bearer,
+        "bus",
+        &send_req("req-no-route-label", "agy-patch@sini.patch"),
+        &h.limits,
+    )
+    .await
+    .expect_err("label target under no_route must fail closed with NotVerifiableViaHub");
+    assert!(
+        matches!(label_err, Error::NotVerifiableViaHub),
+        "got {label_err:?}"
+    );
+    assert_eq!(h.send_calls.load(Ordering::SeqCst), 2);
+    h.server.abort();
+}
+
+#[tokio::test]
+async fn admitted_hub_routed_node_non_no_route_or_empty_nodes_stays_denied() {
+    for nodes in [
+        json!([]),
+        json!([{"node": "sini.patch", "status": "unreachable"}]),
+        json!([{"node": "other.node", "status": "no_route"}]),
+    ] {
+        let nodes_clone = nodes.clone();
+        let mut h = setup_harness(["*@sini.patch".into()].into(), move |req| {
+            match req["action"].as_str() {
+                Some("list") => json!({
+                    "status": "ok",
+                    "nodes": nodes_clone,
+                    "recipients": [],
+                    "total": 0,
+                    "truncated": false
+                }),
+                other => panic!("send must not be called for {other:?}"),
+            }
+        })
+        .await;
+
+        let err = dispatch(
+            &mut h.store,
+            &h.endpoint,
+            &h.verifier,
+            &h.bearer,
+            "bus",
+            &send_req(
+                "req-deny",
+                "11111111-1111-4111-8111-111111111111@sini.patch",
+            ),
+            &h.limits,
+        )
+        .await
+        .expect_err("non-no_route or empty nodes must stay denied");
+        assert!(matches!(err, Error::Denied), "for {nodes}: got {err:?}");
+        assert_eq!(h.send_calls.load(Ordering::SeqCst), 0);
+        h.server.abort();
+    }
+}
+
+#[tokio::test]
+async fn xmsg_list_preserves_no_route_node_status_for_admitted_node() {
+    let mut h = setup_harness(["*@sini.patch".into()].into(), |req| {
+        match req["action"].as_str() {
+            Some("list") => json!({
+                "status": "ok",
+                "nodes": [{"node": "sini.patch", "status": "no_route", "detail": "no peer entry or route for sini.patch"}],
+                "recipients": [],
+                "total": 0,
+                "truncated": false
+            }),
+            other => panic!("unexpected action {other:?}"),
+        }
+    })
+    .await;
+
+    let listed = xmsg_mcp_gateway::outbound::list(
+        &mut h.store,
+        &h.endpoint,
+        &h.verifier,
+        &h.bearer,
+        &xmsg_mcp_gateway::outbound::ListArguments {
+            node: Some("sini.patch".into()),
+            kind: None,
+            status: None,
+            within: None,
+            tag: None,
+        },
+        &h.limits,
+    )
+    .await
+    .expect("list for no_route node must succeed");
+    assert!(listed.recipients.is_empty());
+    assert_eq!(listed.total, 0);
+    assert_eq!(listed.nodes.len(), 1);
+    assert_eq!(listed.nodes[0].node, "sini.patch");
+    assert_eq!(listed.nodes[0].status, "no_route");
+    h.server.abort();
+}

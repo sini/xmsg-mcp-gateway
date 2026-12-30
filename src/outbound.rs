@@ -1315,6 +1315,13 @@ fn is_qualified_subagent_id(s: &str) -> bool {
     false
 }
 
+fn list_reports_no_route_for_node(recipients: &xmsg::client::ListResult, node: &str) -> bool {
+    recipients.recipients.is_empty()
+        && recipients.nodes.len() == 1
+        && recipients.nodes[0].node == node
+        && recipients.nodes[0].status == "no_route"
+}
+
 fn is_exact_hub_routed_target(name: &str) -> bool {
     if is_uuid_shaped(name) {
         return true;
@@ -1973,7 +1980,19 @@ async fn submit(
             {
                 Ok(recipients) => {
                     if !node_scoped_send_admitted(&recipients, &target, name, node) {
-                        return Err(Error::Denied);
+                        if list_reports_no_route_for_node(&recipients, node) {
+                            if !is_exact_hub_routed_target(name) {
+                                return Err(Error::NotVerifiableViaHub);
+                            }
+                            tracing::info!(
+                                target: "gateway_dispatch",
+                                operation = "xmsg_send",
+                                path = "hub_routed_unverified",
+                                "admitted node has no_route in leaf list; routing exact canonical target via hub"
+                            );
+                        } else {
+                            return Err(Error::Denied);
+                        }
                     }
                 }
                 Err(xmsg::client::ClientError::Refused { code }) if code == "not_found" => {
