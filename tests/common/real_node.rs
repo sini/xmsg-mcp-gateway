@@ -93,6 +93,29 @@ pub fn pinned_binary() -> PathBuf {
     binary
 }
 
+#[allow(dead_code)]
+pub fn binary_for_env_or_pin(env_var: &str, expected_rev: &str) -> PathBuf {
+    let binary = PathBuf::from(
+        std::env::var_os(env_var)
+            .or_else(|| std::env::var_os("XMSG_GATEWAY_BIN"))
+            .unwrap_or_else(|| {
+                panic!("required xmsg binary missing for {env_var} ({expected_rev})")
+            }),
+    );
+    assert!(
+        binary.is_file(),
+        "required xmsg executable missing: {binary:?}"
+    );
+    let version = Command::new(&binary).arg("--version").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim(),
+        format!("xmsg 0.1.0+{expected_rev}"),
+        "wrong xmsg fixture revision for {env_var}"
+    );
+    binary
+}
+
 pub struct Authority {
     params: rcgen::CertificateParams,
     key: rcgen::KeyPair,
@@ -181,18 +204,26 @@ impl Prepared {
         }
     }
     pub fn peer(&self, other: &Self, grants: serde_json::Value) {
-        let mut peer = serde_json::json!({"address":format!("127.0.0.1:{}",other.port),
-            "ca":self.temp.path().join("ca.pem"), "identities":[other.uri],
-            "allow":["list","send","reply"], "principals":[other.config.service],
-            "targets":[self.config.service], "from":["127.0.0.1/32"]});
-        for (key, value) in grants.as_object().unwrap() {
-            if value.is_null() {
-                peer.as_object_mut().unwrap().remove(key);
-            } else {
-                peer[key] = value.clone();
+        self.peers(&[(other, grants)]);
+    }
+    #[allow(dead_code)]
+    pub fn peers(&self, entries: &[(&Self, serde_json::Value)]) {
+        let mut peers_obj = serde_json::Map::new();
+        for (other, grants) in entries {
+            let mut peer = serde_json::json!({"address":format!("127.0.0.1:{}",other.port),
+                "ca":self.temp.path().join("ca.pem"), "identities":[other.uri],
+                "allow":["list","send","reply"], "principals":[other.config.service],
+                "targets":[self.config.service], "from":["127.0.0.1/32"]});
+            for (key, value) in grants.as_object().unwrap() {
+                if value.is_null() {
+                    peer.as_object_mut().unwrap().remove(key);
+                } else {
+                    peer[key] = value.clone();
+                }
             }
+            peers_obj.insert(other.config.expected_node.clone(), peer);
         }
-        let peers = serde_json::json!({"peers":{other.config.expected_node.clone():peer}});
+        let peers = serde_json::json!({"peers": peers_obj});
         private_file(
             &self.temp.path().join("peers.json"),
             peers.to_string().as_bytes(),
