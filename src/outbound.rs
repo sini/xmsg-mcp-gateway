@@ -190,6 +190,7 @@ impl Store {
             framed_text TEXT NOT NULL, created_at INTEGER NOT NULL, retry_until INTEGER NOT NULL,
             state TEXT NOT NULL CHECK(state IN ('pending','unknown','confirmed')), receipt TEXT,
             submission_revision INTEGER, revision_changed INTEGER NOT NULL DEFAULT 0 CHECK(revision_changed IN (0,1)),
+            refusal_reason TEXT,
             PRIMARY KEY(owner, operation, request_id)
         );")?;
         tx.pragma_update(None, "user_version", OUTBOUND_SCHEMA_VERSION)?;
@@ -827,28 +828,11 @@ impl Request {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum RefusalReason {
-    TargetUnavailable,
-    PayloadTooLarge,
-}
-
-impl RefusalReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::TargetUnavailable => "target_unavailable",
-            Self::PayloadTooLarge => "payload_too_large",
-        }
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "operation", content = "receipt")]
 pub enum Receipt {
     Send(xmsg::client::SendResult),
     Reply(Box<xmsg::client::ReplyRecord>),
-    Refused(RefusalReason),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -857,23 +841,25 @@ pub enum Outcome {
     Expired,
     Unknown,
     ExpiredUnknown,
-    Refused(RefusalReason),
+    Refused,
     Confirmed(Receipt),
 }
 
-fn outcome_from_receipt_json(raw: &str) -> Result<Outcome, Error> {
-    Ok(match serde_json::from_str::<Receipt>(raw)? {
-        Receipt::Refused(reason) => Outcome::Refused(reason),
-        other => Outcome::Confirmed(other),
-    })
+pub(crate) fn refusal_column_ready(connection: &Connection) -> Result<bool, rusqlite::Error> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('outbound_reservations') WHERE name='refusal_reason')",
+        [],
+        |row| row.get(0),
+    )
 }
 
-fn definite_refusal_reason(error: &xmsg::client::ClientError) -> Option<RefusalReason> {
+// A code belongs here only if no path returns it after an acceptance.
+fn definite_refusal_reason(error: &xmsg::client::ClientError) -> Option<&'static str> {
     match error {
         xmsg::client::ClientError::Refused { code } => match code.as_str() {
-            "not_found" | "no_listener" | "denied" | "gone" | "not_live" | "live_elsewhere"
-            | "ambiguous" => Some(RefusalReason::TargetUnavailable),
-            "payload_too_large" => Some(RefusalReason::PayloadTooLarge),
+            "not_found" | "no_listener" | "not_live" | "live_elsewhere" | "ambiguous" => {
+                Some("target_unavailable")
+            }
             _ => None,
         },
         _ => None,
@@ -1027,6 +1013,7 @@ struct Reservation {
     created_at: i64,
     retry_until: i64,
     receipt: Option<String>,
+    refusal_reason: Option<String>,
     target: String,
 }
 
@@ -1109,7 +1096,12 @@ impl Store {
         } else {
             "'[]'"
         };
-        let sql = format!("SELECT idempotency_key,payload_hash,sender,grant_id,grant_revision,framed_text,created_at,retry_until,receipt,target,correlation,{refs_column} FROM outbound_reservations WHERE owner=?1 AND operation=?2 AND request_id=?3");
+        let refusal_column = if refusal_column_ready(&self.connection)? {
+            "refusal_reason"
+        } else {
+            "NULL"
+        };
+        let sql = format!("SELECT idempotency_key,payload_hash,sender,grant_id,grant_revision,framed_text,created_at,retry_until,receipt,target,correlation,{refs_column},{refusal_column} FROM outbound_reservations WHERE owner=?1 AND operation=?2 AND request_id=?3");
         let row = self
             .connection
             .query_row(&sql, params![owner, op, id.as_str()], |r| {
@@ -1131,6 +1123,7 @@ impl Store {
                     created_at: r.get(6)?,
                     retry_until: r.get(7)?,
                     receipt: r.get(8)?,
+                    refusal_reason: r.get(12)?,
                     target: r.get(9)?,
                     correlation: r.get(10)?,
                     attachments,
@@ -1758,7 +1751,11 @@ async fn dispatch_on_connection(
             }
             if let Some(receipt) = reservation.receipt {
                 require_current(context, store)?;
-                return outcome_from_receipt_json(&receipt);
+                return Ok(Outcome::Confirmed(serde_json::from_str(&receipt)?));
+            }
+            if reservation.refusal_reason.is_some() {
+                require_current(context, store)?;
+                return Ok(Outcome::Refused);
             }
         }
         return Ok(Outcome::Pending);
@@ -1782,7 +1779,7 @@ async fn dispatch_on_connection(
     let may_have_submitted = AtomicBool::new(
         store
             .reservation(&owner, op, id)?
-            .is_some_and(|row| row.receipt.is_none()),
+            .is_some_and(|row| row.receipt.is_none() && row.refusal_reason.is_none()),
     );
     let remaining = limits.timeout.saturating_sub(started.elapsed());
     let result = tokio::time::timeout(
@@ -1985,7 +1982,11 @@ async fn submit(
         }
         if let Some(receipt) = &reservation.receipt {
             require_current(context, store)?;
-            return outcome_from_receipt_json(receipt);
+            return Ok(Outcome::Confirmed(serde_json::from_str(receipt)?));
+        }
+        if reservation.refusal_reason.is_some() {
+            require_current(context, store)?;
+            return Ok(Outcome::Refused);
         }
         if reservation.expired(limits) {
             store.expire_reservation(reservation, limits)?;
@@ -2237,13 +2238,17 @@ async fn submit(
                                 target: "gateway_outbound_refused",
                                 operation = op,
                                 wire_code = %code,
-                                reason = reason.as_str(),
+                                reason,
                                 "xmsg definitely refused first submission"
                             );
                         }
-                        let refusal_receipt = Receipt::Refused(reason);
-                        tx.execute("UPDATE outbound_reservations SET state='confirmed', receipt=?2, submission_revision=?3, revision_changed=?4 WHERE idempotency_key=?1 AND receipt IS NULL", params![reservation.key,serde_json::to_string(&refusal_receipt)?,authority.revision,revision!=authority.revision])?;
-                        Outcome::Refused(reason)
+                        if !refusal_column_ready(&tx)? {
+                            tx.execute_batch(
+                                "ALTER TABLE outbound_reservations ADD COLUMN refusal_reason TEXT;",
+                            )?;
+                        }
+                        tx.execute("UPDATE outbound_reservations SET state='unknown', refusal_reason=?2, submission_revision=?3, revision_changed=?4 WHERE idempotency_key=?1 AND receipt IS NULL", params![reservation.key, reason, authority.revision, revision!=authority.revision])?;
+                        Outcome::Refused
                     } else {
                         tx.execute("UPDATE outbound_reservations SET state='unknown', submission_revision=?2, revision_changed=?3 WHERE idempotency_key=?1 AND receipt IS NULL",params![reservation.key,authority.revision,revision!=authority.revision])?;
                         Outcome::Unknown
@@ -2360,6 +2365,7 @@ mod reservation_time_tests {
             created_at: 100,
             retry_until: 101,
             receipt: None,
+            refusal_reason: None,
             target: String::new(),
         };
         assert_eq!(
@@ -2558,8 +2564,6 @@ mod events_reply_tests {
         for code in [
             "not_found",
             "no_listener",
-            "denied",
-            "gone",
             "not_live",
             "live_elsewhere",
             "ambiguous",
@@ -2569,17 +2573,14 @@ mod events_reply_tests {
             };
             assert_eq!(
                 definite_refusal_reason(&err),
-                Some(RefusalReason::TargetUnavailable),
-                "expected TargetUnavailable for {code}"
+                Some("target_unavailable"),
+                "expected target_unavailable for {code}"
             );
         }
-        assert_eq!(
-            definite_refusal_reason(&xmsg::client::ClientError::Refused {
-                code: "payload_too_large".into(),
-            }),
-            Some(RefusalReason::PayloadTooLarge)
-        );
         for code in [
+            "gone",
+            "denied",
+            "payload_too_large",
             "bad_request",
             "bad_sender",
             "capture_disabled",

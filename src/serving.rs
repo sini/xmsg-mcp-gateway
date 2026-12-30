@@ -1697,7 +1697,10 @@ async fn broker_call(
                 Outcome::Pending=>("pending",None),
                 Outcome::Unknown=>("unknown",None),
                 Outcome::ExpiredUnknown => return Ok(json!({"state":"unknown","request_id":request_id,"reconciliation_required":true})),
-                Outcome::Refused(reason) => return Ok(json!({"state": "refused", "reason": reason.as_str(), "request_id": request_id, "reconciliation_required": false, "detail": "nothing was sent; use a new request_id after correcting the target or payload"})),
+                Outcome::Refused => {
+                    diagnostic::emit(operation, "refused", "target_unavailable");
+                    return Ok(json!({"state": "refused", "reason": "target_unavailable", "request_id": request_id, "reconciliation_required": false, "detail": "nothing was sent; use a new request_id after correcting the target"}));
+                }
                 Outcome::Expired => return Ok(recovery::expired_result(&request_id)),
             };
             if receipt.is_some() {
@@ -1863,7 +1866,7 @@ async fn messaging_call(
             diagnostic::emit(operation, "unknown", "unknown")
         }
         Ok(Outcome::Expired) => diagnostic::emit(operation, "unknown", "expired"),
-        Ok(Outcome::Refused(reason)) => diagnostic::emit(operation, "refused", reason.as_str()),
+        Ok(Outcome::Refused) => diagnostic::emit(operation, "refused", "target_unavailable"),
         Ok(Outcome::Confirmed(_)) => {}
     }
     match result {
@@ -1879,14 +1882,14 @@ async fn messaging_call(
             tool_result(json!({"state":"unknown",
             "request_id":request_id,"reconciliation_required":true})),
         ),
-        Ok(Outcome::Refused(reason)) => rpc_result(
+        Ok(Outcome::Refused) => rpc_result(
             &id,
             tool_result(json!({
                 "state": "refused",
-                "reason": reason.as_str(),
+                "reason": "target_unavailable",
                 "request_id": request_id,
                 "reconciliation_required": false,
-                "detail": "nothing was sent; use a new request_id after correcting the target or payload"
+                "detail": "nothing was sent; use a new request_id after correcting the target"
             })),
         ),
         Ok(Outcome::Expired) => rpc_result(&id, tool_result(recovery::expired_result(&request_id))),

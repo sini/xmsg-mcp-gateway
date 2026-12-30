@@ -147,6 +147,15 @@ pub struct Prepared {
     max_body_bytes: usize,
 }
 impl Prepared {
+    #[allow(dead_code)]
+    pub fn rv_dir(&self) -> PathBuf {
+        self.temp.path().to_path_buf()
+    }
+    #[allow(dead_code)]
+    pub fn rv_release(mut self) -> tempfile::TempDir {
+        self.listener.take();
+        self.temp
+    }
     pub fn create(service: &str, user: &str, authority: Option<&Authority>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();

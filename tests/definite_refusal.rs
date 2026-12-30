@@ -326,7 +326,7 @@ async fn first_submission_definite_refusal_repeats_without_resending_and_survive
         "{vs}"
     );
 
-    // payload_too_large maps to reason payload_too_large.
+    // payload_too_large can follow a 202 acceptance if the response body drops, so it stays unknown.
     let (st_p, vp, _) = fixture::request(
         &serving,
         "good-token",
@@ -341,11 +341,7 @@ async fn first_submission_definite_refusal_repeats_without_resending_and_survive
     )
     .await;
     assert_eq!(st_p, StatusCode::OK, "{vp}");
-    assert_eq!(vp["result"]["structuredContent"]["state"], "refused");
-    assert_eq!(
-        vp["result"]["structuredContent"]["reason"],
-        "payload_too_large"
-    );
+    assert_eq!(vp["result"]["structuredContent"]["state"], "unknown");
     assert_eq!(bus.send_calls.load(Ordering::SeqCst), 2);
 
     // Gateway restart preserves refused state and does not resubmit.
@@ -529,5 +525,114 @@ async fn old_database_rows_keep_their_meaning_after_opening() {
             val["result"]["structuredContent"]["results"][0]["state"], expected_state,
             "old row {req_id} changed meaning: {val}"
         );
+    }
+}
+
+fn send_req(id: &str, to: &str) -> Value {
+    rpc(
+        "xmsg_send",
+        json!({"to": to, "text": "hello", "request_id": id}),
+    )
+}
+
+const TARGET_THIRD: &str = "aaaa1111-1111-4111-8111-111111111111@third.fixture";
+
+#[tokio::test]
+async fn crash_between_submission_and_commit_stays_unknown() {
+    let (setup, bus, _d) = setup_mock_bus(5000).await;
+    let serving = Serving::from_owner_file(&setup.config_file).await.unwrap();
+    let (_, v) = ready_request(&serving, "good-token", send_req("crash", TARGET_THIRD)).await;
+    assert_eq!(v["result"]["structuredContent"]["state"], "refused", "{v}");
+    drop(serving);
+
+    // Simulate crash after submission before outcome commit: pending row with no receipt/refusal.
+    let c = rusqlite::Connection::open(&setup.store_file).unwrap();
+    assert_eq!(
+        c.execute(
+            "UPDATE outbound_reservations SET state='pending',receipt=NULL,refusal_reason=NULL,submission_revision=NULL WHERE request_id='crash'",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    drop(c);
+
+    let serving = Serving::from_owner_file(&setup.config_file).await.unwrap();
+    let (_, v) = ready_request(&serving, "good-token", send_req("crash", TARGET_THIRD)).await;
+    assert_eq!(v["result"]["structuredContent"]["state"], "unknown", "{v}");
+    assert_eq!(bus.send_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn concurrent_same_id_submits_once() {
+    let (setup, bus, _d) = setup_mock_bus(5000).await;
+    let serving = Serving::from_owner_file(&setup.config_file).await.unwrap();
+    ready_request(&serving, "good-token", send_req("warm", TARGET_THIRD)).await;
+    bus.behaviors
+        .lock()
+        .unwrap()
+        .push_back(MockSendBehavior::DelayThenError {
+            delay: Duration::from_millis(500),
+            code: "not_found",
+        });
+    let (a, b) = tokio::join!(
+        fixture::request(&serving, "good-token", send_req("conc", TARGET_THIRD)),
+        fixture::request(&serving, "good-token", send_req("conc", TARGET_THIRD))
+    );
+    assert_eq!(a.0, StatusCode::OK, "{}", a.1);
+    assert_eq!(b.0, StatusCode::OK, "{}", b.1);
+    let (_, c, _) = fixture::request(&serving, "good-token", send_req("conc", TARGET_THIRD)).await;
+    assert_eq!(c["result"]["structuredContent"]["state"], "refused", "{c}");
+    assert_eq!(bus.send_calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn every_code_through_the_tool() {
+    let (setup, bus, _d) = setup_mock_bus(5000).await;
+    let serving = Serving::from_owner_file(&setup.config_file).await.unwrap();
+    ready_request(&serving, "good-token", send_req("warm", TARGET_THIRD)).await;
+    for (code, want) in [
+        ("not_found", "refused"),
+        ("no_listener", "refused"),
+        ("not_live", "refused"),
+        ("live_elsewhere", "refused"),
+        ("ambiguous", "refused"),
+        ("gone", "unknown"),
+        ("denied", "unknown"),
+        ("payload_too_large", "unknown"),
+        ("bad_request", "unknown"),
+        ("peer_unreachable", "unknown"),
+        ("rate_limited", "unknown"),
+        ("conflict", "unknown"),
+        ("Not_Found", "unknown"),
+        ("error", "unknown"),
+        ("brand_new", "unknown"),
+    ] {
+        bus.behaviors
+            .lock()
+            .unwrap()
+            .push_back(MockSendBehavior::Error { code });
+        let (_, v, _) = fixture::request(
+            &serving,
+            "good-token",
+            send_req(&format!("c-{code}"), TARGET_THIRD),
+        )
+        .await;
+        assert_eq!(
+            v["result"]["structuredContent"]["state"], want,
+            "{code} {v}"
+        );
+        if want == "refused" {
+            assert_eq!(
+                v["result"]["structuredContent"]["reason"],
+                "target_unavailable"
+            );
+            assert!(
+                !v.to_string()
+                    .replace(&format!("c-{code}"), "")
+                    .contains(code),
+                "wire code leaked: {v}"
+            );
+        }
     }
 }

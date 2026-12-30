@@ -324,10 +324,9 @@ an uncertain result.
 After submission may have occurred, a deadline/disconnect does not cancel it.
 The existing `pending`/`unknown` result and read-only `xmsg_message_status` remain
 the recovery path; a definite refusal on the first submission (`not_found`,
-`no_listener`, `denied`, `gone`, `not_live`, `live_elsewhere`, `ambiguous`, or
-`payload_too_large`) instead returns `state: "refused"` (`target_unavailable` or
-`payload_too_large`, `reconciliation_required: false`, nothing sent, new
-`request_id` required to retry) and is reported the same way by
+`no_listener`, `not_live`, `live_elsewhere`, or `ambiguous`) instead returns
+`state: "refused"` (`reason: "target_unavailable"`, `reconciliation_required: false`,
+nothing sent, new `request_id` required to retry) and is reported the same way by
 `xmsg_message_status`. Gist result lookup or provider failures after a confirmed
 submission return pending recovery, never `submitted:false`. Revocation still
 withholds the broker result. Unavailable reads, Events operations and local ACK

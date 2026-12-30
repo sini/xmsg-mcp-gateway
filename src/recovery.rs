@@ -90,7 +90,12 @@ pub(crate) fn dispatch(
             )? {
                 return Ok(expired_result(&args.request_id));
             }
-            let mut statement = tx.prepare("SELECT operation,state,receipt,retry_until,recovery_until FROM outbound_reservations WHERE owner=?1 AND request_id=?2 AND sender=?3 AND grant_id=?4 ORDER BY operation")?;
+            let refusal_column = if crate::outbound::refusal_column_ready(&tx)? {
+                "refusal_reason"
+            } else {
+                "NULL"
+            };
+            let mut statement = tx.prepare(&format!("SELECT operation,state,receipt,retry_until,recovery_until,{refusal_column} FROM outbound_reservations WHERE owner=?1 AND request_id=?2 AND sender=?3 AND grant_id=?4 ORDER BY operation"))?;
             let mut matches = Vec::new();
             for row in statement.query_map(
                 params![owner, args.request_id, mailbox, authority.grant_id],
@@ -101,25 +106,24 @@ pub(crate) fn dispatch(
                         r.get::<_, Option<String>>(2)?,
                         r.get::<_, i64>(3)?,
                         r.get::<_, Option<i64>>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 },
             )? {
-                let (operation, state, receipt, retry_until, recovery_until) = row?;
+                let (operation, state, receipt, retry_until, recovery_until, refusal_reason) = row?;
                 if recovery_until.ok_or(crate::outbound::Error::Busy)? <= now {
                     let mut value = expired_result(&args.request_id);
                     value["operation"] = json!(operation);
                     matches.push(value);
                     continue;
                 }
-                if let Some(raw) = &receipt {
-                    if let Ok(crate::outbound::Receipt::Refused(reason)) =
-                        serde_json::from_str::<crate::outbound::Receipt>(raw)
-                    {
+                if receipt.is_none() {
+                    if let Some(reason) = refusal_reason {
                         matches.push(json!({
                             "operation": operation,
                             "state": "refused",
-                            "reason": reason.as_str(),
-                            "detail": "nothing was sent; use a new request_id after correcting the target or payload"
+                            "reason": reason,
+                            "detail": "nothing was sent; use a new request_id after correcting the target"
                         }));
                         continue;
                     }

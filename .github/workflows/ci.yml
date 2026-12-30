@@ -168,6 +168,8 @@ jobs:
           export XMSG_THREE_NODE_EAC9136_BIN="$PWD/.artifacts/transport/$eac_rev/xmsg"
           cargo test --locked --test three_node_hub_routed -- --ignored --nocapture 2>&1 | tee three-node-hub-routed.log
           grep -F '2 passed; 0 failed; 0 ignored' three-node-hub-routed.log
+          cargo test --locked --test rv114_leaf_body -- --ignored --nocapture 2>&1 | tee rv114-leaf-body.log
+          grep -F '2 passed; 0 failed; 0 ignored' rv114-leaf-body.log
 
   broker-bridge:
     runs-on: ubuntu-latest
