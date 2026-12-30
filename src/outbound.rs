@@ -1779,7 +1779,7 @@ async fn dispatch_on_connection(
     let may_have_submitted = AtomicBool::new(
         store
             .reservation(&owner, op, id)?
-            .is_some_and(|row| row.receipt.is_none() && row.refusal_reason.is_none()),
+            .is_some_and(|row| row.receipt.is_none()),
     );
     let remaining = limits.timeout.saturating_sub(started.elapsed());
     let result = tokio::time::timeout(
